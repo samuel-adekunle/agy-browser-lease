@@ -1,0 +1,23 @@
+{
+  "browser-lease": {
+    "PreToolUse": [
+      {
+        "matcher": "mcp_chrome_devtools_.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./hooks/browser-lease.mjs pre",
+            "timeout": 20
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./hooks/browser-lease.mjs stop",
+        "timeout": 10
+      }
+    ]
+  }
+}
