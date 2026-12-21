@@ -6,21 +6,23 @@ import { setTimeout as delay2 } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
 // src/conversation.ts
-import { readFileSync as readFileSync2 } from "node:fs";
+import { readFileSync } from "node:fs";
 import os2 from "node:os";
 import path2 from "node:path";
 
 // src/lock.ts
 import { randomUUID } from "node:crypto";
 import {
+  chmodSync,
   closeSync,
   existsSync,
+  constants as fsConstants,
   fstatSync,
+  lstatSync,
   mkdirSync,
   openSync,
-  readFileSync,
+  readSync,
   renameSync,
-  statSync,
   unlinkSync,
   writeFileSync
 } from "node:fs";
@@ -28,8 +30,12 @@ import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 var DEFAULT_LOCK_TIMEOUT_MS = 5000;
-var DEFAULT_LOCK_STALE_MS = 12000;
+var DEFAULT_CORRUPT_LOCK_GRACE_MS = 2000;
+var MAX_STATE_BYTES = 1048576;
+var MAX_LOCK_BYTES = 65536;
 var LOCK_RETRY_MS = 15;
+var WIN32_RETRY_BACKOFFS_MS = [10, 20, 40, 80, 120];
+var WIN32_TRANSIENT_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
 function isRecord(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -40,6 +46,28 @@ function asNumber(value, fallback = 0) {
   const num = typeof value === "number" ? value : Number(value);
   return Number.isFinite(num) ? num : fallback;
 }
+function errorCode(err) {
+  return isRecord(err) && typeof err.code === "string" ? err.code : undefined;
+}
+function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+function withWin32Retry(fn) {
+  let attempt = 0;
+  while (true) {
+    try {
+      return fn();
+    } catch (err) {
+      const code = errorCode(err);
+      const waitMs = WIN32_RETRY_BACKOFFS_MS[attempt];
+      if (process.platform !== "win32" || !code || !WIN32_TRANSIENT_CODES.has(code) || waitMs === undefined) {
+        throw err;
+      }
+      sleepSync(waitMs);
+      attempt += 1;
+    }
+  }
+}
 function defaultIsPidAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) {
     return false;
@@ -47,7 +75,11 @@ function defaultIsPidAlive(pid) {
   try {
     process.kill(pid, 0);
     return true;
-  } catch {
+  } catch (err) {
+    const code = errorCode(err);
+    if (code === "EPERM") {
+      return true;
+    }
     return false;
   }
 }
@@ -68,9 +100,25 @@ function resolveStateDir(env = process.env) {
   }
   return path.join(os.homedir(), ".gemini", "runtime");
 }
+function ensureSafeStateDir(dir) {
+  mkdirSync(dir, { recursive: true, mode: 448 });
+  if (process.platform === "win32") {
+    return;
+  }
+  const st = lstatSync(dir);
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new Error(`Unsafe browser-lease state directory (not a real directory): ${dir}`);
+  }
+  if (typeof process.getuid === "function" && st.uid !== process.getuid()) {
+    throw new Error(`Unsafe browser-lease state directory (foreign owner): ${dir}`);
+  }
+  if ((st.mode & 18) !== 0) {
+    chmodSync(dir, 448);
+  }
+}
 function statePaths(env = process.env) {
   const dir = resolveStateDir(env);
-  mkdirSync(dir, { recursive: true, mode: 448 });
+  ensureSafeStateDir(dir);
   return {
     dir,
     lockPath: path.join(dir, "agy-browser-lease.lock"),
@@ -84,6 +132,36 @@ function emptyState() {
     reservation: null,
     waiters: []
   };
+}
+function readRegularFileBounded(filePath, maxBytes) {
+  const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+  const fd = withWin32Retry(() => openSync(filePath, flags));
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      throw new Error(`Expected regular file: ${filePath}`);
+    }
+    if (st.size > maxBytes) {
+      throw new Error(`File exceeds maximum size (${maxBytes} bytes): ${filePath}`);
+    }
+    const chunks = [];
+    const buf = Buffer.allocUnsafe(Math.min(65536, maxBytes + 1));
+    let total = 0;
+    while (true) {
+      const read = readSync(fd, buf, 0, Math.min(buf.length, maxBytes + 1 - total), null);
+      if (read === 0) {
+        break;
+      }
+      total += read;
+      if (total > maxBytes) {
+        throw new Error(`File exceeds maximum size (${maxBytes} bytes): ${filePath}`);
+      }
+      chunks.push(Buffer.from(buf.subarray(0, read)));
+    }
+    return Buffer.concat(chunks, total).toString("utf8");
+  } finally {
+    closeSync(fd);
+  }
 }
 function normalizeActiveLease(raw) {
   if (!isRecord(raw)) {
@@ -144,30 +222,47 @@ function normalizeWaiter(raw) {
   return entry;
 }
 function readState(leasePath) {
-  if (!existsSync(leasePath)) {
-    return emptyState();
-  }
+  let rawText;
   try {
-    const data = JSON.parse(readFileSync(leasePath, "utf8"));
-    if (!isRecord(data)) {
+    rawText = readRegularFileBounded(leasePath, MAX_STATE_BYTES);
+  } catch (err) {
+    if (errorCode(err) === "ENOENT") {
       return emptyState();
     }
-    if (data.version === 2) {
-      const waitersRaw = Array.isArray(data.waiters) ? data.waiters : [];
-      const waiters = [];
-      for (const item of waitersRaw) {
-        const waiter = normalizeWaiter(item);
-        if (waiter) {
-          waiters.push(waiter);
-        }
-      }
-      return {
-        version: 2,
-        lease: normalizeActiveLease(data.lease),
-        reservation: normalizeReservation(data.reservation),
-        waiters
-      };
+    throw err;
+  }
+  let data;
+  try {
+    data = JSON.parse(rawText);
+  } catch (err) {
+    if (err instanceof SyntaxError) {
+      return emptyState();
     }
+    throw err;
+  }
+  if (!isRecord(data)) {
+    return emptyState();
+  }
+  if (data.version !== undefined && data.version !== 2) {
+    throw new Error(`Unsupported lease state version: ${String(data.version)}`);
+  }
+  if (data.version === 2) {
+    const waitersRaw = Array.isArray(data.waiters) ? data.waiters : [];
+    const waiters = [];
+    for (const item of waitersRaw) {
+      const waiter = normalizeWaiter(item);
+      if (waiter) {
+        waiters.push(waiter);
+      }
+    }
+    return {
+      version: 2,
+      lease: normalizeActiveLease(data.lease),
+      reservation: normalizeReservation(data.reservation),
+      waiters
+    };
+  }
+  if (typeof data.rootConversationId === "string" && data.rootConversationId.length > 0) {
     const legacy = normalizeActiveLease(data);
     if (legacy) {
       return {
@@ -177,32 +272,49 @@ function readState(leasePath) {
         waiters: []
       };
     }
-    return emptyState();
-  } catch {
-    return emptyState();
   }
-}
-function writeState(leasePath, state) {
-  const tmpPath = `${leasePath}.${process.pid}.${randomUUID()}.tmp`;
-  writeFileSync(tmpPath, `${JSON.stringify(state, null, 2)}
-`, {
-    encoding: "utf8",
-    mode: 384
-  });
-  renameSync(tmpPath, leasePath);
+  return emptyState();
 }
 function unlinkIfExists(filePath) {
   try {
-    unlinkSync(filePath);
+    withWin32Retry(() => unlinkSync(filePath));
   } catch (err) {
-    if (err.code !== "ENOENT") {
+    if (errorCode(err) !== "ENOENT") {
       throw err;
     }
   }
 }
-function readLockData(lockPath) {
+function writeState(leasePath, state) {
+  const tmpPath = `${leasePath}.${process.pid}.${randomUUID()}.tmp`;
+  const fd = openSync(tmpPath, "wx", 384);
   try {
-    const raw = JSON.parse(readFileSync(lockPath, "utf8"));
+    try {
+      writeFileSync(fd, `${JSON.stringify(state, null, 2)}
+`, "utf8");
+    } finally {
+      closeSync(fd);
+    }
+    withWin32Retry(() => renameSync(tmpPath, leasePath));
+  } catch (err) {
+    try {
+      unlinkIfExists(tmpPath);
+    } catch {}
+    throw err;
+  }
+}
+function readLockData(lockPath) {
+  let rawText;
+  try {
+    rawText = readRegularFileBounded(lockPath, MAX_LOCK_BYTES);
+  } catch (err) {
+    const code = errorCode(err);
+    if (code === "ENOENT") {
+      return null;
+    }
+    throw err;
+  }
+  try {
+    const raw = JSON.parse(rawText);
     if (!isRecord(raw)) {
       return null;
     }
@@ -215,26 +327,32 @@ function readLockData(lockPath) {
     return null;
   }
 }
-function isLockStatStale(mtimeMs, data, isPidAlive, staleMs) {
+function isLockStatStale(st, data, nowMs, isPidAlive, corruptGraceMs) {
   if (data) {
-    if (!isPidAlive(data.pid)) {
-      return true;
-    }
-    return Date.now() - data.createdAtMs > staleMs;
+    return !isPidAlive(data.pid);
   }
-  return Date.now() - mtimeMs > staleMs;
+  return nowMs() - st.mtimeMs > corruptGraceMs;
 }
-function statSafe(filePath) {
+function lstatSafe(filePath) {
   try {
-    const st = statSync(filePath);
-    return { dev: st.dev, ino: st.ino, mtimeMs: st.mtimeMs };
-  } catch {
-    return null;
+    const st = lstatSync(filePath);
+    return {
+      dev: st.dev,
+      ino: st.ino,
+      mtimeMs: st.mtimeMs,
+      isFile: st.isFile(),
+      isSymbolicLink: st.isSymbolicLink()
+    };
+  } catch (err) {
+    if (errorCode(err) === "ENOENT") {
+      return null;
+    }
+    throw err;
   }
 }
-function unlinkIfSameFile(filePath, expected, expectedToken) {
-  const curStat = statSafe(filePath);
-  if (!curStat || curStat.dev !== expected.dev || curStat.ino !== expected.ino) {
+function unlinkIfSameFile(filePath, expected, expectedToken, requireCorrupt = false) {
+  const curStat = lstatSafe(filePath);
+  if (!curStat?.isFile || curStat.dev !== expected.dev || curStat.ino !== expected.ino) {
     return false;
   }
   if (expectedToken !== undefined) {
@@ -242,97 +360,130 @@ function unlinkIfSameFile(filePath, expected, expectedToken) {
     if (!curData || curData.token !== expectedToken) {
       return false;
     }
+  } else if (requireCorrupt) {
+    const curData = readLockData(filePath);
+    if (curData !== null) {
+      return false;
+    }
   }
   unlinkIfExists(filePath);
   return true;
 }
-function tryReapStaleLock(lockPath, origStat, isPidAlive, staleMs) {
+function createLockFile(filePath, payload) {
+  const fd = openSync(filePath, "wx", 384);
+  let closed = false;
+  let fileId = null;
+  const closeOnce = () => {
+    if (!closed) {
+      closed = true;
+      closeSync(fd);
+    }
+  };
+  try {
+    const st = fstatSync(fd);
+    fileId = { dev: st.dev, ino: st.ino };
+    writeFileSync(fd, JSON.stringify(payload), "utf8");
+    closeOnce();
+    return fileId;
+  } catch (err) {
+    try {
+      closeOnce();
+    } catch {}
+    try {
+      if (fileId) {
+        unlinkIfSameFile(filePath, fileId);
+      } else {
+        unlinkIfExists(filePath);
+      }
+    } catch {}
+    throw err;
+  }
+}
+function tryReapStaleLock(lockPath, origStat, origData, nowMs, isPidAlive, corruptGraceMs) {
   const reapPath = `${lockPath}.reap`;
   const reapToken = randomUUID();
   let reapId;
   try {
-    const rfd = openSync(reapPath, "wx", 384);
-    try {
-      const rst = fstatSync(rfd);
-      reapId = { dev: rst.dev, ino: rst.ino };
-      const payload = {
-        pid: process.pid,
-        token: reapToken,
-        createdAtMs: Date.now()
-      };
-      writeFileSync(rfd, JSON.stringify(payload), "utf8");
-    } finally {
-      closeSync(rfd);
-    }
+    reapId = createLockFile(reapPath, {
+      pid: process.pid,
+      token: reapToken,
+      createdAtMs: nowMs()
+    });
   } catch (err) {
-    if (err.code !== "EEXIST") {
+    if (errorCode(err) !== "EEXIST") {
       throw err;
     }
-    const existingReap = statSafe(reapPath);
-    if (existingReap && isLockStatStale(existingReap.mtimeMs, readLockData(reapPath), isPidAlive, staleMs)) {
-      unlinkIfSameFile(reapPath, existingReap);
+    const existingReap = lstatSafe(reapPath);
+    if (!existingReap) {
+      return false;
+    }
+    if (!existingReap.isFile) {
+      throw new Error(`Unsafe lock reaper path (not a regular file): ${reapPath}`);
+    }
+    const existingReapData = readLockData(reapPath);
+    if (isLockStatStale(existingReap, existingReapData, nowMs, isPidAlive, corruptGraceMs)) {
+      unlinkIfSameFile(reapPath, existingReap, existingReapData?.token, existingReapData === null);
     }
     return false;
   }
   try {
-    const curStat = statSafe(lockPath);
+    const curStat = lstatSafe(lockPath);
     if (!curStat) {
       return true;
+    }
+    if (!curStat.isFile) {
+      throw new Error(`Unsafe lock path (not a regular file): ${lockPath}`);
     }
     if (curStat.dev !== origStat.dev || curStat.ino !== origStat.ino) {
       return false;
     }
     const curData = readLockData(lockPath);
-    if (!isLockStatStale(curStat.mtimeMs, curData, isPidAlive, staleMs)) {
+    if (!isLockStatStale(curStat, curData, nowMs, isPidAlive, corruptGraceMs)) {
       return false;
     }
-    unlinkIfExists(lockPath);
-    return true;
+    return unlinkIfSameFile(lockPath, origStat, origData?.token, origData === null);
   } finally {
     unlinkIfSameFile(reapPath, reapId, reapToken);
   }
 }
 async function withFileLock(lockPath, fn, options = {}) {
   const timeoutMs = options.timeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS;
-  const staleMs = options.staleMs ?? DEFAULT_LOCK_STALE_MS;
+  const corruptGraceMs = options.corruptGraceMs ?? DEFAULT_CORRUPT_LOCK_GRACE_MS;
   const isPidAlive = options.isPidAlive ?? defaultIsPidAlive;
+  const nowMs = options.nowMs ?? (() => Date.now());
   const sleep = options.sleep ?? ((ms) => delay(ms));
-  const deadline = Date.now() + timeoutMs;
+  const deadline = nowMs() + timeoutMs;
   const token = randomUUID();
   let acquired = false;
   let myFileId = null;
+  let attempts = 0;
   while (!acquired) {
+    if (attempts > 0 && nowMs() >= deadline) {
+      throw new Error(`Timed out acquiring lock: ${lockPath}`);
+    }
+    attempts += 1;
     try {
-      const fd = openSync(lockPath, "wx", 384);
-      try {
-        const st = fstatSync(fd);
-        myFileId = { dev: st.dev, ino: st.ino };
-        const payload = {
-          pid: process.pid,
-          token,
-          createdAtMs: Date.now()
-        };
-        writeFileSync(fd, JSON.stringify(payload), "utf8");
-      } finally {
-        closeSync(fd);
-      }
+      myFileId = createLockFile(lockPath, {
+        pid: process.pid,
+        token,
+        createdAtMs: nowMs()
+      });
       acquired = true;
     } catch (err) {
-      if (err.code !== "EEXIST") {
+      if (errorCode(err) !== "EEXIST") {
         throw err;
       }
-      const existingStat = statSafe(lockPath);
+      const existingStat = lstatSafe(lockPath);
       if (existingStat) {
-        const existingData = readLockData(lockPath);
-        if (isLockStatStale(existingStat.mtimeMs, existingData, isPidAlive, staleMs)) {
-          if (tryReapStaleLock(lockPath, existingStat, isPidAlive, staleMs)) {
-            continue;
-          }
+        if (!existingStat.isFile) {
+          throw new Error(`Unsafe lock path (not a regular file): ${lockPath}`);
         }
-      } else {
-        continue;
+        const existingData = readLockData(lockPath);
+        if (isLockStatStale(existingStat, existingData, nowMs, isPidAlive, corruptGraceMs)) {
+          tryReapStaleLock(lockPath, existingStat, existingData, nowMs, isPidAlive, corruptGraceMs);
+        }
       }
-      if (Date.now() >= deadline) {
+      if (nowMs() >= deadline) {
         throw new Error(`Timed out acquiring lock: ${lockPath}`);
       }
       await sleep(LOCK_RETRY_MS);
@@ -349,23 +500,61 @@ async function withFileLock(lockPath, fn, options = {}) {
 
 // src/conversation.ts
 var DEFAULT_HTTP_TIMEOUT_MS = 1500;
+var LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 var DEFAULT_DAEMON_INFO_PATH = path2.join(os2.homedir(), ".gemini", "antigravity-cli", "daemon", "cli-server.json");
+function parseLoopbackBaseUrl(rawAddr) {
+  const candidate = rawAddr.includes("://") ? rawAddr : `http://${rawAddr}`;
+  let url;
+  try {
+    url = new URL(candidate);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    return null;
+  }
+  if (!LOOPBACK_HOSTNAMES.has(url.hostname)) {
+    return null;
+  }
+  if (url.username || url.password || url.search || url.hash) {
+    return null;
+  }
+  if (url.pathname !== "/" && url.pathname !== "") {
+    return null;
+  }
+  if (url.port) {
+    if (!/^\d+$/.test(url.port)) {
+      return null;
+    }
+    const port = Number(url.port);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      return null;
+    }
+  }
+  return url.origin;
+}
 function resolveDaemonEndpoint(env = process.env, daemonInfoPath = DEFAULT_DAEMON_INFO_PATH, isPidAlive = defaultIsPidAlive) {
   const addr = env.ANTIGRAVITY_LS_ADDRESS?.trim();
   const token = env.ANTIGRAVITY_CSRF_TOKEN?.trim();
-  if (addr && token) {
-    const baseUrl = addr.startsWith("http://") || addr.startsWith("https://") ? addr : `http://${addr}`;
+  if (addr || token) {
+    if (!addr || !token) {
+      return null;
+    }
+    const baseUrl = parseLoopbackBaseUrl(addr);
+    if (!baseUrl) {
+      return null;
+    }
     return { baseUrl, token };
   }
   try {
-    const raw = JSON.parse(readFileSync2(daemonInfoPath, "utf8"));
+    const raw = JSON.parse(readFileSync(daemonInfoPath, "utf8"));
     if (!isRecord(raw)) {
       return null;
     }
     const pid = raw.pid;
     const port = Number(raw.port);
-    const csrf = asString(raw.csrfToken);
-    if (typeof pid === "number" && Number.isInteger(pid) && pid > 0 && Number.isInteger(port) && port > 0 && csrf && isPidAlive(pid)) {
+    const csrf = asString(raw.csrfToken).trim();
+    if (typeof pid === "number" && Number.isInteger(pid) && pid > 0 && Number.isInteger(port) && port >= 1 && port <= 65535 && csrf && isPidAlive(pid)) {
       return { baseUrl: `http://127.0.0.1:${port}`, token: csrf };
     }
   } catch {
@@ -387,9 +576,11 @@ async function fetchConversation(convId, env = process.env, daemonInfoPath = DEF
         "x-antigravity-csrf-token": endpoint.token
       },
       body: JSON.stringify({ conversationId: convId }),
+      redirect: "error",
       signal: AbortSignal.timeout(timeoutMs)
     });
     if (response.status === 404) {
+      await response.body?.cancel().catch(() => {});
       return { status: "not_found" };
     }
     if (!response.ok) {
@@ -398,7 +589,9 @@ async function fetchConversation(convId, env = process.env, daemonInfoPath = DEF
         if (isRecord(errBody) && errBody.code === "not_found") {
           return { status: "not_found" };
         }
-      } catch {}
+      } catch {
+        await response.body?.cancel().catch(() => {});
+      }
       return { status: "unreachable" };
     }
     const data = await response.json();
@@ -412,15 +605,24 @@ async function fetchConversation(convId, env = process.env, daemonInfoPath = DEF
 }
 function createCachedLookup(inner, ttlMs = 1000) {
   const cache = new Map;
+  const inFlight = new Map;
   return async (convId) => {
-    const now = Date.now();
     const cached = cache.get(convId);
-    if (cached && cached.expiresAtMs > now) {
+    if (cached && cached.expiresAtMs > Date.now()) {
       return cached.value;
     }
-    const value = await inner(convId);
-    cache.set(convId, { value, expiresAtMs: now + ttlMs });
-    return value;
+    const pending = inFlight.get(convId);
+    if (pending) {
+      return pending;
+    }
+    const promise = inner(convId).then((value) => {
+      cache.set(convId, { value, expiresAtMs: Date.now() + ttlMs });
+      return value;
+    }).finally(() => {
+      inFlight.delete(convId);
+    });
+    inFlight.set(convId, promise);
+    return promise;
   };
 }
 async function resolveIdentity(convId, lookup, env = process.env) {
@@ -452,7 +654,8 @@ async function resolveIdentity(convId, lookup, env = process.env) {
       parentConversationId: parentId,
       title,
       runState,
-      archived
+      archived,
+      lookupStatus: "ok"
     };
   }
   const envConv = env.ANTIGRAVITY_CONVERSATION_ID;
@@ -464,7 +667,8 @@ async function resolveIdentity(convId, lookup, env = process.env) {
     parentConversationId: "",
     title: fallback,
     runState: "",
-    archived: false
+    archived: false,
+    lookupStatus: res.status
   };
 }
 
@@ -474,26 +678,49 @@ var DEFAULT_WAIT_MS = 8000;
 var DEFAULT_RESERVATION_GRACE_SECONDS = 45;
 var DEFAULT_WAITER_TTL_SECONDS = 900;
 var DEFAULT_POLL_INTERVAL_MS = 250;
-function parseBoundedInt(raw, fallback, min, max) {
+var MAX_WAITERS = 64;
+var MAX_NOTE_LENGTH = 500;
+var MAX_DISPLAY_TITLE_LENGTH = 100;
+function parseStrictInt(raw) {
+  const trimmed = raw.trim();
+  if (!/^-?\d+$/.test(trimmed)) {
+    return null;
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed)) {
+    return null;
+  }
+  return parsed;
+}
+function parseBoundedEnvInt(raw, fallback, min, max) {
   if (!raw?.trim()) {
     return fallback;
   }
-  const parsed = Number.parseInt(raw.trim(), 10);
-  if (!Number.isFinite(parsed)) {
+  const parsed = parseStrictInt(raw);
+  if (parsed === null) {
     return fallback;
   }
   return Math.min(max, Math.max(min, parsed));
 }
+function validateOverrideInt(value, fallback, name, min, max) {
+  if (value === undefined) {
+    return fallback;
+  }
+  if (!Number.isInteger(value) || value < min || value > max) {
+    throw new Error(`Invalid config ${name}: expected integer in [${min}, ${max}], got ${value}`);
+  }
+  return value;
+}
 function resolveConfig(env = process.env, overrides = {}) {
   return {
-    ttlSeconds: overrides.ttlSeconds ?? parseBoundedInt(env.AGY_BROWSER_LEASE_TTL_SECONDS, DEFAULT_LEASE_TTL_SECONDS, 15, Number.MAX_SAFE_INTEGER),
-    waitMs: overrides.waitMs ?? parseBoundedInt(env.AGY_BROWSER_LEASE_WAIT_MS, DEFAULT_WAIT_MS, 0, 15000),
-    graceSeconds: overrides.graceSeconds ?? parseBoundedInt(env.AGY_BROWSER_LEASE_GRACE_SECONDS, DEFAULT_RESERVATION_GRACE_SECONDS, 5, 300),
-    waiterTtlSeconds: overrides.waiterTtlSeconds ?? parseBoundedInt(env.AGY_BROWSER_LEASE_WAITER_TTL_SECONDS, DEFAULT_WAITER_TTL_SECONDS, 60, 7200),
-    pollIntervalMs: overrides.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS,
-    lockTimeoutMs: overrides.lockTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS,
-    lockStaleMs: overrides.lockStaleMs ?? DEFAULT_LOCK_STALE_MS,
-    httpTimeoutMs: overrides.httpTimeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS
+    ttlSeconds: validateOverrideInt(overrides.ttlSeconds, parseBoundedEnvInt(env.AGY_BROWSER_LEASE_TTL_SECONDS, DEFAULT_LEASE_TTL_SECONDS, 15, Number.MAX_SAFE_INTEGER), "ttlSeconds", 15, Number.MAX_SAFE_INTEGER),
+    waitMs: validateOverrideInt(overrides.waitMs, parseBoundedEnvInt(env.AGY_BROWSER_LEASE_WAIT_MS, DEFAULT_WAIT_MS, 0, 12000), "waitMs", 0, 12000),
+    graceSeconds: validateOverrideInt(overrides.graceSeconds, parseBoundedEnvInt(env.AGY_BROWSER_LEASE_GRACE_SECONDS, DEFAULT_RESERVATION_GRACE_SECONDS, 5, 300), "graceSeconds", 5, 300),
+    waiterTtlSeconds: validateOverrideInt(overrides.waiterTtlSeconds, parseBoundedEnvInt(env.AGY_BROWSER_LEASE_WAITER_TTL_SECONDS, DEFAULT_WAITER_TTL_SECONDS, 60, 7200), "waiterTtlSeconds", 60, 7200),
+    pollIntervalMs: validateOverrideInt(overrides.pollIntervalMs, DEFAULT_POLL_INTERVAL_MS, "pollIntervalMs", 10, 5000),
+    lockTimeoutMs: validateOverrideInt(overrides.lockTimeoutMs, DEFAULT_LOCK_TIMEOUT_MS, "lockTimeoutMs", 100, 60000),
+    corruptLockGraceMs: validateOverrideInt(overrides.corruptLockGraceMs, DEFAULT_CORRUPT_LOCK_GRACE_MS, "corruptLockGraceMs", 100, 60000),
+    httpTimeoutMs: validateOverrideInt(overrides.httpTimeoutMs, DEFAULT_HTTP_TIMEOUT_MS, "httpTimeoutMs", 100, 15000)
   };
 }
 function defaultScriptPath() {
@@ -503,17 +730,43 @@ function defaultScriptPath() {
     return path3.resolve(process.argv[1] ?? "hooks/browser-lease.mjs");
   }
 }
+function sanitizeDisplayText(text, maxLen = MAX_DISPLAY_TITLE_LENGTH) {
+  let cleaned = "";
+  for (let i = 0;i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code <= 31 || code === 127) {
+      cleaned += " ";
+    } else if (text[i] === "'") {
+      cleaned += "`";
+    } else {
+      cleaned += text[i];
+    }
+  }
+  const normalized = cleaned.replace(/\s+/g, " ").trim();
+  if (normalized.length <= maxLen) {
+    return normalized;
+  }
+  return `${normalized.slice(0, Math.max(1, maxLen - 3))}...`;
+}
+function shellQuotePath(filePath) {
+  if (process.platform === "win32") {
+    return `"${filePath.replaceAll('"', "\\\"")}"`;
+  }
+  return `'${filePath.replaceAll("'", "'\\''")}'`;
+}
 function makeDepsContext(deps) {
   const env = deps.env ?? process.env;
   const config = resolveConfig(env, deps.config);
   const now = deps.now ?? (() => Date.now() / 1000);
-  const nowMs = deps.nowMs ?? (() => Date.now());
+  const monoNowMs = deps.nowMs ?? (() => performance.now());
+  const wallNowMs = deps.nowMs ?? (() => Date.now());
   const sleep = deps.sleep ?? ((ms) => delay2(ms));
   const isPidAlive = deps.isPidAlive ?? defaultIsPidAlive;
   const daemonInfoPath = deps.daemonInfoPath ?? DEFAULT_DAEMON_INFO_PATH;
   const scriptPath = path3.resolve(deps.scriptPath ?? defaultScriptPath());
-  const lookup = deps.lookupConversation ?? createCachedLookup((id) => fetchConversation(id, env, daemonInfoPath, isPidAlive, config.httpTimeoutMs));
-  return { env, config, now, nowMs, sleep, isPidAlive, scriptPath, lookup };
+  const effectiveHttpTimeoutMs = Math.min(config.httpTimeoutMs, 1500);
+  const lookup = deps.lookupConversation ?? createCachedLookup((id) => fetchConversation(id, env, daemonInfoPath, isPidAlive, effectiveHttpTimeoutMs));
+  return { env, config, now, monoNowMs, wallNowMs, sleep, isPidAlive, scriptPath, lookup };
 }
 function isArchivedOrMissing(res) {
   if (res.status === "not_found") {
@@ -524,12 +777,62 @@ function isArchivedOrMissing(res) {
   }
   return false;
 }
+function collectLookupIds(state) {
+  const ids = new Set;
+  if (state.lease) {
+    if (state.lease.conversationId) {
+      ids.add(state.lease.conversationId);
+    }
+    if (state.lease.rootConversationId) {
+      ids.add(state.lease.rootConversationId);
+    }
+  }
+  if (state.reservation?.rootConversationId) {
+    ids.add(state.reservation.rootConversationId);
+  }
+  for (const w of state.waiters) {
+    if (w.rootConversationId) {
+      ids.add(w.rootConversationId);
+    }
+  }
+  return [...ids];
+}
+async function prefetchLookups(ids, lookup, budgetMs) {
+  const results = new Map;
+  if (ids.length === 0) {
+    return results;
+  }
+  let timer;
+  const timeoutPromise = new Promise((resolve) => {
+    timer = setTimeout(resolve, budgetMs);
+  });
+  const allLookups = Promise.all(ids.map(async (id) => {
+    try {
+      const res = await lookup(id);
+      results.set(id, res);
+    } catch {
+      results.set(id, { status: "unreachable" });
+    }
+  })).then(() => {});
+  try {
+    await Promise.race([allLookups, timeoutPromise]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+  return results;
+}
+function lookupFromMap(lookupMap, id) {
+  return lookupMap.get(id) ?? { status: "unreachable" };
+}
 function promoteNextWaiter(state, grantedByRootId, now, graceSeconds) {
   const next = state.waiters[0];
   if (!next) {
     state.reservation = null;
     return null;
   }
+  next.expiresAt = Math.max(next.expiresAt, now + graceSeconds);
   const reservation = {
     rootConversationId: next.rootConversationId,
     title: next.title,
@@ -541,6 +844,7 @@ function promoteNextWaiter(state, grantedByRootId, now, graceSeconds) {
   return reservation;
 }
 function sortAndDedupWaiters(waiters) {
+  const origOrder = waiters.map((w) => w.rootConversationId);
   const byRoot = new Map;
   for (const w of waiters) {
     const prev = byRoot.get(w.rootConversationId);
@@ -551,11 +855,22 @@ function sortAndDedupWaiters(waiters) {
     const earliest = Math.min(prev.enqueuedAt, w.enqueuedAt);
     const keepNew = w.updatedAt >= prev.updatedAt;
     const merged = keepNew ? { ...w, enqueuedAt: earliest } : { ...prev, enqueuedAt: earliest };
+    if (merged.note === undefined) {
+      const fallbackNote = prev.note ?? w.note;
+      if (fallbackNote !== undefined) {
+        merged.note = fallbackNote;
+      }
+    }
     byRoot.set(w.rootConversationId, merged);
   }
-  return [...byRoot.values()].sort((a, b) => a.enqueuedAt - b.enqueuedAt);
+  const sorted = [...byRoot.values()].sort((a, b) => a.enqueuedAt - b.enqueuedAt);
+  const changed = sorted.length !== origOrder.length || sorted.some((w, idx) => w.rootConversationId !== origOrder[idx]);
+  return { waiters: sorted, changed };
 }
-async function pruneState(state, now, config, lookup) {
+function snapshotLeaseMatches(snapshotLease, currentLease) {
+  return snapshotLease !== null && snapshotLease.conversationId === currentLease.conversationId && snapshotLease.acquiredAt === currentLease.acquiredAt && snapshotLease.renewedAt === currentLease.renewedAt;
+}
+function applyPrune(state, now, config, lookupMap, options) {
   let changed = false;
   let reapedLeaseRootId = null;
   let expiredReservationRootId = null;
@@ -568,26 +883,34 @@ async function pruneState(state, now, config, lookup) {
       leaseStateLabel = "EXPIRED";
       changed = true;
     } else {
-      const res = await lookup(lease.conversationId);
-      if (isArchivedOrMissing(res)) {
+      const leaseMatchesSnapshot = options?.snapshotLease === undefined || snapshotLeaseMatches(options.snapshotLease, lease);
+      const convRes = lookupFromMap(lookupMap, lease.conversationId);
+      const rootRes = lease.conversationId !== lease.rootConversationId ? lookupFromMap(lookupMap, lease.rootConversationId) : convRes;
+      if (leaseMatchesSnapshot && isArchivedOrMissing(convRes)) {
         reapedLeaseRootId = lease.rootConversationId;
         state.lease = null;
-        leaseStateLabel = res.status === "not_found" ? "NOT_FOUND" : "ARCHIVED";
+        leaseStateLabel = convRes.status === "not_found" ? "NOT_FOUND" : "ARCHIVED";
         changed = true;
-      } else if (res.status === "ok") {
-        const st = isRecord(res.info.state) ? res.info.state : {};
+      } else if (leaseMatchesSnapshot && lease.conversationId !== lease.rootConversationId && isArchivedOrMissing(rootRes)) {
+        reapedLeaseRootId = lease.rootConversationId;
+        state.lease = null;
+        leaseStateLabel = rootRes.status === "not_found" ? "NOT_FOUND" : "ARCHIVED";
+        changed = true;
+      } else if (leaseMatchesSnapshot && convRes.status === "ok") {
+        const st = isRecord(convRes.info.state) ? convRes.info.state : {};
         const runState = asString(st.runState);
-        if (runState !== "RUN_STATE_RUNNING") {
+        if (runState && runState !== "RUN_STATE_RUNNING") {
           reapedLeaseRootId = lease.rootConversationId;
           state.lease = null;
-          leaseStateLabel = runState || "IDLE";
+          leaseStateLabel = runState;
           changed = true;
         } else {
-          leaseStateLabel = runState;
-          const ann = isRecord(res.info.annotations) ? res.info.annotations : {};
+          leaseStateLabel = runState || "UNKNOWN";
+          const ann = isRecord(convRes.info.annotations) ? convRes.info.annotations : {};
           const freshTitle = asString(ann.title) || asString(st.summary);
-          if (lease.conversationId === lease.rootConversationId && freshTitle) {
+          if (lease.conversationId === lease.rootConversationId && freshTitle && freshTitle !== lease.holderTitle) {
             lease.holderTitle = freshTitle;
+            changed = true;
           }
         }
       } else {
@@ -602,7 +925,7 @@ async function pruneState(state, now, config, lookup) {
       state.reservation = null;
       changed = true;
     } else {
-      const res = await lookup(reservation.rootConversationId);
+      const res = lookupFromMap(lookupMap, reservation.rootConversationId);
       if (isArchivedOrMissing(res)) {
         expiredReservationRootId = reservation.rootConversationId;
         state.reservation = null;
@@ -610,12 +933,12 @@ async function pruneState(state, now, config, lookup) {
       }
     }
   }
-  const deduped = sortAndDedupWaiters(state.waiters);
-  if (deduped.length !== state.waiters.length) {
+  const dedup = sortAndDedupWaiters(state.waiters);
+  if (dedup.changed) {
     changed = true;
   }
   const activeWaiters = [];
-  for (const waiter of deduped) {
+  for (const waiter of dedup.waiters) {
     if (waiter.expiresAt <= now) {
       changed = true;
       continue;
@@ -628,7 +951,7 @@ async function pruneState(state, now, config, lookup) {
       changed = true;
       continue;
     }
-    const wRes = await lookup(waiter.rootConversationId);
+    const wRes = lookupFromMap(lookupMap, waiter.rootConversationId);
     if (isArchivedOrMissing(wRes)) {
       changed = true;
       continue;
@@ -636,27 +959,37 @@ async function pruneState(state, now, config, lookup) {
     activeWaiters.push(waiter);
   }
   state.waiters = activeWaiters;
-  if (reapedLeaseRootId !== null && state.lease === null && state.reservation === null) {
-    if (state.waiters.length > 0) {
-      promoteNextWaiter(state, reapedLeaseRootId, now, config.graceSeconds);
-      changed = true;
-    }
+  if ((reapedLeaseRootId !== null || expiredReservationRootId !== null) && state.lease === null && state.reservation === null && state.waiters.length > 0) {
+    promoteNextWaiter(state, reapedLeaseRootId ?? expiredReservationRootId ?? "", now, config.graceSeconds);
+    changed = true;
   }
   return { state, changed, leaseStateLabel };
 }
+function sanitizeNote(note) {
+  if (!note?.trim()) {
+    return;
+  }
+  const cleaned = sanitizeDisplayText(note, MAX_NOTE_LENGTH);
+  return cleaned || undefined;
+}
 function upsertWaiter(state, identity, now, config, note) {
+  const cleanNote = sanitizeNote(note);
   const existing = state.waiters.find((w) => w.rootConversationId === identity.rootConversationId);
   if (existing) {
     existing.conversationId = identity.conversationId;
     existing.title = identity.title;
     existing.updatedAt = now;
     existing.expiresAt = now + config.waiterTtlSeconds;
-    if (note?.trim()) {
-      existing.note = note.trim();
+    if (cleanNote !== undefined) {
+      existing.note = cleanNote;
     }
-    state.waiters = sortAndDedupWaiters(state.waiters);
+    state.waiters = sortAndDedupWaiters(state.waiters).waiters;
     const idx2 = state.waiters.findIndex((w) => w.rootConversationId === identity.rootConversationId);
-    return { entry: existing, position: idx2 + 1 };
+    const updated = state.waiters[idx2] ?? existing;
+    return { entry: updated, position: idx2 + 1 };
+  }
+  if (state.waiters.length >= MAX_WAITERS) {
+    return null;
   }
   const entry = {
     rootConversationId: identity.rootConversationId,
@@ -666,13 +999,13 @@ function upsertWaiter(state, identity, now, config, note) {
     updatedAt: now,
     expiresAt: now + config.waiterTtlSeconds
   };
-  if (note?.trim()) {
-    entry.note = note.trim();
+  if (cleanNote !== undefined) {
+    entry.note = cleanNote;
   }
   state.waiters.push(entry);
-  state.waiters = sortAndDedupWaiters(state.waiters);
+  state.waiters = sortAndDedupWaiters(state.waiters).waiters;
   const idx = state.waiters.findIndex((w) => w.rootConversationId === identity.rootConversationId);
-  return { entry, position: idx + 1 };
+  return { entry: state.waiters[idx] ?? entry, position: idx + 1 };
 }
 function removeRootFromWaiters(state, rootId) {
   const before = state.waiters.length;
@@ -683,23 +1016,49 @@ function formatPeersAhead(peers) {
   if (peers.length === 0) {
     return "none";
   }
-  return peers.map((peer, idx) => `#${idx + 1} '${peer.title}' (conversation://${peer.rootConversationId})`).join(", ");
+  return peers.map((peer, idx) => `#${idx + 1} '${sanitizeDisplayText(peer.title)}' (conversation://${peer.rootConversationId})`).join(", ");
 }
-function formatLeaseDenial(lease, leaseStateLabel, position, ahead, callerConvId, now, scriptPath) {
+function formatLeaseDenial(lease, leaseStateLabel, position, ahead, now, scriptPath) {
   const ttlLeft = Math.max(1, Math.trunc(lease.expiresAt - now));
+  const holderTitle = sanitizeDisplayText(lease.holderTitle);
+  const quotedScript = shellQuotePath(scriptPath);
   const lastAhead = ahead[ahead.length - 1];
-  const coordination = position === 1 ? `You are #1 in line. Call send_message to recipient '${lease.rootConversationId}' with your task and urgency to request a handoff ping, then end your turn without polling.` : `You are #${position} in line (ahead: ${formatPeersAhead(ahead)}). Call send_message to '${lastAhead?.rootConversationId ?? lease.rootConversationId}' to chain a handoff ping (only message the holder and peers ahead when urgent to negotiate priority).`;
-  return `Shared Chrome browser session is currently leased by '${lease.holderTitle}' ` + `(conversation://${lease.rootConversationId}, state=${leaseStateLabel}, ttl=${ttlLeft}s). ` + `${coordination} ` + `Helper CLI (see browser-lease skill): node "${scriptPath}" <status|yield|handoff ${callerConvId}|release>.`;
+  let coordination;
+  if (position === null) {
+    coordination = `Waiter queue is full (${MAX_WAITERS} peers). Call send_message to '${lease.rootConversationId}' to request a handoff ping once Chrome frees up.`;
+  } else if (position === 1) {
+    coordination = `You are #1 in line. Call send_message to recipient '${lease.rootConversationId}' with your task and urgency to request a handoff ping, then end your turn without polling.`;
+  } else {
+    coordination = `You are #${position} in line (ahead: ${formatPeersAhead(ahead)}). Call send_message to '${lastAhead?.rootConversationId ?? lease.rootConversationId}' to chain a handoff ping (only message the holder and peers ahead when urgent to negotiate priority).`;
+  }
+  return `Shared Chrome browser session is currently leased by '${holderTitle}' ` + `(conversation://${lease.rootConversationId}, state=${leaseStateLabel}, ttl=${ttlLeft}s). ` + `${coordination} ` + `Helper CLI (see browser-lease skill): node ${quotedScript} <status|yield|enqueue>.`;
 }
-function formatReservationDenial(reservation, position, ahead, callerConvId, now, scriptPath) {
+function formatReservationDenial(reservation, position, ahead, now, scriptPath) {
   const graceLeft = Math.max(1, Math.trunc(reservation.expiresAt - now));
+  const resTitle = sanitizeDisplayText(reservation.title);
+  const quotedScript = shellQuotePath(scriptPath);
   const otherAhead = ahead.filter((p) => p.rootConversationId !== reservation.rootConversationId);
   const aheadSummary = otherAhead.length > 0 ? ` (also ahead: ${formatPeersAhead(otherAhead)})` : "";
-  const coordination = position === 1 || position === 2 && ahead[0]?.rootConversationId === reservation.rootConversationId ? `Call send_message to '${reservation.rootConversationId}' if you need to coordinate priority${aheadSummary}, then end your turn without polling.` : `Call send_message to '${otherAhead[otherAhead.length - 1]?.rootConversationId ?? reservation.rootConversationId}' to chain a handoff ping${aheadSummary}.`;
-  return `Shared Chrome browser session is reserved for '${reservation.title}' ` + `(conversation://${reservation.rootConversationId}, grace=${graceLeft}s) during handoff. ` + `You are #${position} in line. ${coordination} ` + `Helper CLI (see browser-lease skill): node "${scriptPath}" <status|yield|handoff ${callerConvId}|release>.`;
+  let coordination;
+  if (position === null) {
+    coordination = `Waiter queue is full (${MAX_WAITERS} peers). Call send_message to '${reservation.rootConversationId}' if you need to coordinate priority${aheadSummary}.`;
+  } else if (position === 1 || position === 2 && ahead[0]?.rootConversationId === reservation.rootConversationId) {
+    coordination = `You are #${position} in line. Call send_message to '${reservation.rootConversationId}' if you need to coordinate priority${aheadSummary}, then end your turn without polling.`;
+  } else {
+    coordination = `You are #${position} in line. Call send_message to '${otherAhead[otherAhead.length - 1]?.rootConversationId ?? reservation.rootConversationId}' to chain a handoff ping${aheadSummary}.`;
+  }
+  return `Shared Chrome browser session is reserved for '${resTitle}' ` + `(conversation://${reservation.rootConversationId}, grace=${graceLeft}s) during handoff. ` + `${coordination} ` + `Helper CLI (see browser-lease skill): node ${quotedScript} <status|yield|enqueue>.`;
 }
 function formatSiblingDenial(lease, scriptPath) {
-  return `Another subagent (${lease.conversationId}) inside this same conversation ` + `(conversation://${lease.rootConversationId}) already holds the shared Chrome browser lease. ` + "Serialize browser subagents within a conversation instead of running them in parallel. " + `Helper CLI (see browser-lease skill): node "${scriptPath}" status.`;
+  const quotedScript = shellQuotePath(scriptPath);
+  return `Another subagent (${lease.conversationId}) inside this same conversation ` + `(conversation://${lease.rootConversationId}) already holds the shared Chrome browser lease. ` + "Serialize browser subagents within a conversation instead of running them in parallel. " + `Helper CLI (see browser-lease skill): node ${quotedScript} status.`;
+}
+function matchOfflineRoot(state, convId) {
+  if (state.lease?.conversationId === convId) {
+    return state.lease.rootConversationId;
+  }
+  const waiter = state.waiters.find((w) => w.conversationId === convId);
+  return waiter?.rootConversationId ?? null;
 }
 async function handlePre(payload, deps = {}) {
   const toolCall = isRecord(payload.toolCall) ? payload.toolCall : {};
@@ -712,40 +1071,50 @@ async function handlePre(payload, deps = {}) {
   if (!convId) {
     return {};
   }
-  const identity = await resolveIdentity(convId, ctx.lookup, ctx.env);
-  const rootId = identity.rootConversationId;
+  const deadlineMs = ctx.monoNowMs() + ctx.config.waitMs;
+  let identity = await resolveIdentity(convId, ctx.lookup, ctx.env);
   const { lockPath, leasePath } = statePaths(ctx.env);
-  const deadlineMs = ctx.nowMs() + ctx.config.waitMs;
+  const lockOpts = {
+    timeoutMs: ctx.config.lockTimeoutMs,
+    corruptGraceMs: ctx.config.corruptLockGraceMs,
+    isPidAlive: ctx.isPidAlive,
+    nowMs: ctx.wallNowMs,
+    sleep: ctx.sleep
+  };
   while (true) {
-    const canWaitMore = ctx.nowMs() < deadlineMs;
+    const snapshot = readState(leasePath);
+    const lookupMap = await prefetchLookups(collectLookupIds(snapshot), ctx.lookup, Math.min(ctx.config.httpTimeoutMs, 1500));
     const outcome = await withFileLock(lockPath, async () => {
       const now = ctx.now();
       const rawState = readState(leasePath);
-      const { state, changed, leaseStateLabel } = await pruneState(rawState, now, ctx.config, ctx.lookup);
+      const { state, changed, leaseStateLabel } = applyPrune(rawState, now, ctx.config, lookupMap, { snapshotLease: snapshot.lease });
+      const effectiveRootId = identity.lookupStatus === "unreachable" ? matchOfflineRoot(state, convId) ?? identity.rootConversationId : identity.rootConversationId;
+      const effectiveIdentity = effectiveRootId === identity.rootConversationId ? identity : { ...identity, rootConversationId: effectiveRootId };
       const lease = state.lease;
       if (lease) {
         const isOwnLease = lease.conversationId === convId;
-        const isParentToChild = lease.rootConversationId === rootId && (identity.parentConversationId === lease.conversationId || rootId === lease.conversationId);
+        const isParentToChild = lease.rootConversationId === effectiveRootId && (effectiveIdentity.parentConversationId === lease.conversationId || effectiveRootId === lease.conversationId);
         if (isOwnLease || isParentToChild) {
           state.lease = {
             conversationId: convId,
-            rootConversationId: rootId,
-            parentConversationId: identity.parentConversationId,
-            holderTitle: identity.title,
+            rootConversationId: effectiveRootId,
+            parentConversationId: effectiveIdentity.parentConversationId,
+            holderTitle: effectiveIdentity.title,
             lastTool: toolName,
             acquiredAt: lease.acquiredAt,
             renewedAt: now,
             expiresAt: now + ctx.config.ttlSeconds
           };
-          removeRootFromWaiters(state, rootId);
-          if (state.reservation?.rootConversationId === rootId) {
+          removeRootFromWaiters(state, effectiveRootId);
+          if (state.reservation?.rootConversationId === effectiveRootId) {
             state.reservation = null;
           }
           writeState(leasePath, state);
           return { done: true, decision: { decision: "allow" } };
         }
-        if (lease.rootConversationId === rootId) {
-          if (canWaitMore) {
+        const canWaitMore2 = ctx.monoNowMs() < deadlineMs;
+        if (lease.rootConversationId === effectiveRootId) {
+          if (canWaitMore2) {
             if (changed) {
               writeState(leasePath, state);
             }
@@ -762,72 +1131,72 @@ async function handlePre(payload, deps = {}) {
             }
           };
         }
-        if (canWaitMore) {
+        if (canWaitMore2) {
           if (changed) {
             writeState(leasePath, state);
           }
           return { done: false };
         }
-        const { position: position2 } = upsertWaiter(state, identity, now, ctx.config);
-        const ahead2 = state.waiters.slice(0, position2 - 1);
+        const enqueued2 = upsertWaiter(state, effectiveIdentity, now, ctx.config);
+        const position2 = enqueued2 ? enqueued2.position : null;
+        const ahead2 = position2 !== null ? state.waiters.slice(0, position2 - 1) : state.waiters;
         writeState(leasePath, state);
         return {
           done: true,
           decision: {
             decision: "deny",
-            reason: formatLeaseDenial(lease, leaseStateLabel, position2, ahead2, convId, now, ctx.scriptPath)
+            reason: formatLeaseDenial(lease, leaseStateLabel, position2, ahead2, now, ctx.scriptPath)
           }
         };
       }
       const reservation = state.reservation;
-      if (!reservation || reservation.rootConversationId === rootId) {
+      if (!reservation || reservation.rootConversationId === effectiveRootId) {
         state.lease = {
           conversationId: convId,
-          rootConversationId: rootId,
-          parentConversationId: identity.parentConversationId,
-          holderTitle: identity.title,
+          rootConversationId: effectiveRootId,
+          parentConversationId: effectiveIdentity.parentConversationId,
+          holderTitle: effectiveIdentity.title,
           lastTool: toolName,
           acquiredAt: now,
           renewedAt: now,
           expiresAt: now + ctx.config.ttlSeconds
         };
-        if (reservation?.rootConversationId === rootId) {
+        if (reservation?.rootConversationId === effectiveRootId) {
           state.reservation = null;
         }
-        removeRootFromWaiters(state, rootId);
+        removeRootFromWaiters(state, effectiveRootId);
         writeState(leasePath, state);
         return { done: true, decision: { decision: "allow" } };
       }
+      const canWaitMore = ctx.monoNowMs() < deadlineMs;
       if (canWaitMore) {
         if (changed) {
           writeState(leasePath, state);
         }
         return { done: false };
       }
-      const { position } = upsertWaiter(state, identity, now, ctx.config);
-      const ahead = state.waiters.slice(0, position - 1);
+      const enqueued = upsertWaiter(state, effectiveIdentity, now, ctx.config);
+      const position = enqueued ? enqueued.position : null;
+      const ahead = position !== null ? state.waiters.slice(0, position - 1) : state.waiters;
       writeState(leasePath, state);
       return {
         done: true,
         decision: {
           decision: "deny",
-          reason: formatReservationDenial(reservation, position, ahead, convId, now, ctx.scriptPath)
+          reason: formatReservationDenial(reservation, position, ahead, now, ctx.scriptPath)
         }
       };
-    }, {
-      timeoutMs: ctx.config.lockTimeoutMs,
-      staleMs: ctx.config.lockStaleMs,
-      isPidAlive: ctx.isPidAlive,
-      sleep: ctx.sleep
-    });
+    }, lockOpts);
     if (outcome.done) {
       return outcome.decision;
     }
-    const remainingMs = deadlineMs - ctx.nowMs();
-    if (remainingMs <= 0) {
-      continue;
+    const remainingMs = deadlineMs - ctx.monoNowMs();
+    if (remainingMs > 0) {
+      await ctx.sleep(Math.min(ctx.config.pollIntervalMs, remainingMs));
+      if (identity.lookupStatus === "unreachable") {
+        identity = await resolveIdentity(convId, ctx.lookup, ctx.env);
+      }
     }
-    await ctx.sleep(Math.min(ctx.config.pollIntervalMs, remainingMs));
   }
 }
 async function handleStop(payload, deps = {}) {
@@ -840,10 +1209,14 @@ async function handleStop(payload, deps = {}) {
     return {};
   }
   const { lockPath, leasePath } = statePaths(ctx.env);
+  const snapshot = readState(leasePath);
+  const lookupMap = await prefetchLookups(collectLookupIds(snapshot), ctx.lookup, Math.min(ctx.config.httpTimeoutMs, 1500));
   await withFileLock(lockPath, async () => {
     const now = ctx.now();
     const rawState = readState(leasePath);
-    const { state, changed } = await pruneState(rawState, now, ctx.config, ctx.lookup);
+    const { state, changed } = applyPrune(rawState, now, ctx.config, lookupMap, {
+      snapshotLease: snapshot.lease
+    });
     let dirty = changed;
     if (state.lease) {
       const ownsDirect = state.lease.conversationId === convId;
@@ -862,8 +1235,9 @@ async function handleStop(payload, deps = {}) {
     }
   }, {
     timeoutMs: ctx.config.lockTimeoutMs,
-    staleMs: ctx.config.lockStaleMs,
+    corruptGraceMs: ctx.config.corruptLockGraceMs,
     isPidAlive: ctx.isPidAlive,
+    nowMs: ctx.wallNowMs,
     sleep: ctx.sleep
   });
   return {};
@@ -871,10 +1245,14 @@ async function handleStop(payload, deps = {}) {
 async function handleStatus(deps = {}) {
   const ctx = makeDepsContext(deps);
   const { lockPath, leasePath } = statePaths(ctx.env);
+  const snapshot = readState(leasePath);
+  const lookupMap = await prefetchLookups(collectLookupIds(snapshot), ctx.lookup, Math.min(ctx.config.httpTimeoutMs, 1500));
   return withFileLock(lockPath, async () => {
     const now = ctx.now();
     const rawState = readState(leasePath);
-    const { state, changed } = await pruneState(rawState, now, ctx.config, ctx.lookup);
+    const { state, changed } = applyPrune(rawState, now, ctx.config, lookupMap, {
+      snapshotLease: snapshot.lease
+    });
     if (changed) {
       writeState(leasePath, state);
     }
@@ -887,8 +1265,9 @@ async function handleStatus(deps = {}) {
     };
   }, {
     timeoutMs: ctx.config.lockTimeoutMs,
-    staleMs: ctx.config.lockStaleMs,
+    corruptGraceMs: ctx.config.corruptLockGraceMs,
     isPidAlive: ctx.isPidAlive,
+    nowMs: ctx.wallNowMs,
     sleep: ctx.sleep
   });
 }
@@ -902,38 +1281,73 @@ async function handleHandoff(targetId, options = {}, deps = {}) {
   if (!callerConvId && !options.force) {
     throw new Error("Unable to determine caller conversation ID; pass --from or --force");
   }
-  const graceSeconds = options.graceSeconds !== undefined ? Math.min(300, Math.max(5, Math.trunc(options.graceSeconds))) : ctx.config.graceSeconds;
-  const callerIdentity = callerConvId ? await resolveIdentity(callerConvId, ctx.lookup, ctx.env) : null;
-  const targetIdentity = await resolveIdentity(trimmedTarget, ctx.lookup, ctx.env);
+  let graceSeconds = ctx.config.graceSeconds;
+  if (options.graceSeconds !== undefined) {
+    if (!Number.isInteger(options.graceSeconds) || options.graceSeconds < 5 || options.graceSeconds > 300) {
+      throw new Error(`Invalid graceSeconds: expected integer in [5, 300], got ${options.graceSeconds}`);
+    }
+    graceSeconds = options.graceSeconds;
+  }
   const { lockPath, leasePath } = statePaths(ctx.env);
+  const snapshot = readState(leasePath);
+  const [callerIdentity, targetIdentity, lookupMap] = await Promise.all([
+    callerConvId ? resolveIdentity(callerConvId, ctx.lookup, ctx.env) : Promise.resolve(null),
+    resolveIdentity(trimmedTarget, ctx.lookup, ctx.env),
+    prefetchLookups(collectLookupIds(snapshot), ctx.lookup, Math.min(ctx.config.httpTimeoutMs, 1500))
+  ]);
+  if (targetIdentity.lookupStatus === "not_found" || targetIdentity.archived) {
+    throw new Error(`Cannot hand off Chrome to missing or archived conversation '${trimmedTarget}'`);
+  }
   return withFileLock(lockPath, async () => {
     const now = ctx.now();
     const rawState = readState(leasePath);
-    const { state } = await pruneState(rawState, now, ctx.config, ctx.lookup);
-    if (state.lease && !options.force) {
-      const callerRoot = callerIdentity?.rootConversationId ?? "";
-      const ownsLease = state.lease.conversationId === callerConvId || state.lease.rootConversationId === callerRoot;
-      if (!ownsLease) {
-        throw new Error(`Cannot hand off Chrome: lease is held by '${state.lease.holderTitle}' ` + `(conversation://${state.lease.rootConversationId}). Pass --force to override.`);
+    const { state } = applyPrune(rawState, now, ctx.config, lookupMap, {
+      snapshotLease: snapshot.lease
+    });
+    const callerRoot = callerIdentity && callerIdentity.lookupStatus === "unreachable" ? matchOfflineRoot(state, callerConvId) ?? callerIdentity.rootConversationId : callerIdentity?.rootConversationId ?? "";
+    if (!options.force) {
+      if (state.lease) {
+        const ownsLease = state.lease.conversationId === callerConvId || state.lease.rootConversationId === callerRoot;
+        if (!ownsLease) {
+          throw new Error(`Cannot hand off Chrome: lease is held by '${sanitizeDisplayText(state.lease.holderTitle)}' ` + `(conversation://${state.lease.rootConversationId}). Pass --force to override.`);
+        }
+      } else if (state.reservation) {
+        if (state.reservation.rootConversationId !== callerRoot) {
+          throw new Error(`Cannot hand off Chrome: reservation is held by '${sanitizeDisplayText(state.reservation.title)}' ` + `(conversation://${state.reservation.rootConversationId}). Pass --force to override.`);
+        }
+      } else if (state.waiters.length > 0 && state.waiters[0]?.rootConversationId !== callerRoot) {
+        throw new Error(`Cannot hand off Chrome: '${sanitizeDisplayText(state.waiters[0]?.title ?? "")}' ` + `(conversation://${state.waiters[0]?.rootConversationId ?? ""}) is ahead in queue. Pass --force to override.`);
       }
     }
-    const grantedByRootId = state.lease?.rootConversationId || callerIdentity?.rootConversationId || "";
+    let targetRootId = targetIdentity.rootConversationId;
+    let targetTitle = targetIdentity.title;
+    if (targetIdentity.lookupStatus === "unreachable") {
+      const knownWaiter = state.waiters.find((w) => w.conversationId === trimmedTarget);
+      if (knownWaiter) {
+        targetRootId = knownWaiter.rootConversationId;
+        targetTitle = knownWaiter.title;
+      } else if (state.lease?.conversationId === trimmedTarget) {
+        targetRootId = state.lease.rootConversationId;
+        targetTitle = state.lease.holderTitle;
+      }
+    }
+    const grantedByRootId = state.lease?.rootConversationId || callerRoot || "";
     state.lease = null;
     const reservation = {
-      rootConversationId: targetIdentity.rootConversationId,
-      title: targetIdentity.title,
+      rootConversationId: targetRootId,
+      title: targetTitle,
       grantedByRootId,
       grantedAt: now,
       expiresAt: now + graceSeconds
     };
     state.reservation = reservation;
-    const others = state.waiters.filter((w) => w.rootConversationId !== targetIdentity.rootConversationId);
-    const existingTarget = state.waiters.find((w) => w.rootConversationId === targetIdentity.rootConversationId);
+    const others = state.waiters.filter((w) => w.rootConversationId !== targetRootId);
+    const existingTarget = state.waiters.find((w) => w.rootConversationId === targetRootId);
     const frontTimestamp = others.length > 0 ? Math.min(now, (others[0]?.enqueuedAt ?? now) - 0.001) : now;
     const frontEntry = {
-      rootConversationId: targetIdentity.rootConversationId,
+      rootConversationId: targetRootId,
       conversationId: targetIdentity.conversationId,
-      title: targetIdentity.title,
+      title: targetTitle,
       enqueuedAt: frontTimestamp,
       updatedAt: now,
       expiresAt: Math.max(now + graceSeconds, now + ctx.config.waiterTtlSeconds)
@@ -941,20 +1355,21 @@ async function handleHandoff(targetId, options = {}, deps = {}) {
     if (existingTarget?.note !== undefined) {
       frontEntry.note = existingTarget.note;
     }
-    state.waiters = [frontEntry, ...others];
+    state.waiters = [frontEntry, ...others.slice(0, MAX_WAITERS - 1)];
     writeState(leasePath, state);
     return {
       ok: true,
       statePath: leasePath,
       reservedFor: reservation,
       expiresInSeconds: graceSeconds,
-      notifyRecipient: targetIdentity.rootConversationId,
+      notifyRecipient: targetRootId,
       waiters: state.waiters
     };
   }, {
     timeoutMs: ctx.config.lockTimeoutMs,
-    staleMs: ctx.config.lockStaleMs,
+    corruptGraceMs: ctx.config.corruptLockGraceMs,
     isPidAlive: ctx.isPidAlive,
+    nowMs: ctx.wallNowMs,
     sleep: ctx.sleep
   });
 }
@@ -964,20 +1379,30 @@ async function handleYield(options = {}, deps = {}) {
   if (!convId) {
     throw new Error("Unable to determine conversation ID; pass --conversation-id");
   }
-  const identity = await resolveIdentity(convId, ctx.lookup, ctx.env);
-  const rootId = identity.rootConversationId;
   const { lockPath, leasePath } = statePaths(ctx.env);
+  const snapshot = readState(leasePath);
+  const [identity, lookupMap] = await Promise.all([
+    resolveIdentity(convId, ctx.lookup, ctx.env),
+    prefetchLookups(collectLookupIds(snapshot), ctx.lookup, Math.min(ctx.config.httpTimeoutMs, 1500))
+  ]);
   return withFileLock(lockPath, async () => {
     const now = ctx.now();
     const rawState = readState(leasePath);
-    const { state } = await pruneState(rawState, now, ctx.config, ctx.lookup);
+    const { state, changed } = applyPrune(rawState, now, ctx.config, lookupMap, {
+      snapshotLease: snapshot.lease
+    });
+    const rootId = identity.lookupStatus === "unreachable" ? matchOfflineRoot(state, convId) ?? identity.rootConversationId : identity.rootConversationId;
     const removedWaiter = removeRootFromWaiters(state, rootId);
     let clearedReservation = false;
+    let promotedReservation = null;
     if (state.reservation?.rootConversationId === rootId) {
       state.reservation = null;
       clearedReservation = true;
+      if (state.lease === null && state.waiters.length > 0) {
+        promotedReservation = promoteNextWaiter(state, rootId, now, ctx.config.graceSeconds);
+      }
     }
-    if (removedWaiter || clearedReservation || rawState.waiters.length !== state.waiters.length) {
+    if (changed || removedWaiter || clearedReservation) {
       writeState(leasePath, state);
     }
     return {
@@ -986,12 +1411,15 @@ async function handleYield(options = {}, deps = {}) {
       rootConversationId: rootId,
       removedWaiter,
       clearedReservation,
+      promotedReservation,
+      nextWaiter: state.waiters[0] ?? null,
       waiters: state.waiters
     };
   }, {
     timeoutMs: ctx.config.lockTimeoutMs,
-    staleMs: ctx.config.lockStaleMs,
+    corruptGraceMs: ctx.config.corruptLockGraceMs,
     isPidAlive: ctx.isPidAlive,
+    nowMs: ctx.wallNowMs,
     sleep: ctx.sleep
   });
 }
@@ -1001,12 +1429,18 @@ async function handleRelease(options = {}, deps = {}) {
   if (!convId && !options.force) {
     throw new Error("Unable to determine conversation ID; pass --conversation-id or --force");
   }
-  const identity = convId ? await resolveIdentity(convId, ctx.lookup, ctx.env) : null;
   const { lockPath, leasePath } = statePaths(ctx.env);
+  const snapshot = readState(leasePath);
+  const [identity, lookupMap] = await Promise.all([
+    convId ? resolveIdentity(convId, ctx.lookup, ctx.env) : Promise.resolve(null),
+    prefetchLookups(collectLookupIds(snapshot), ctx.lookup, Math.min(ctx.config.httpTimeoutMs, 1500))
+  ]);
   return withFileLock(lockPath, async () => {
     const now = ctx.now();
     const rawState = readState(leasePath);
-    const { state, changed } = await pruneState(rawState, now, ctx.config, ctx.lookup);
+    const { state, changed } = applyPrune(rawState, now, ctx.config, lookupMap, {
+      snapshotLease: snapshot.lease
+    });
     if (!state.lease) {
       if (changed) {
         writeState(leasePath, state);
@@ -1021,9 +1455,10 @@ async function handleRelease(options = {}, deps = {}) {
         waiters: state.waiters
       };
     }
-    const ownsLease = options.force || state.lease.conversationId === convId || state.lease.rootConversationId === (identity?.rootConversationId ?? "");
+    const callerRoot = identity && identity.lookupStatus === "unreachable" ? matchOfflineRoot(state, convId) ?? identity.rootConversationId : identity?.rootConversationId ?? "";
+    const ownsLease = options.force || state.lease.conversationId === convId || state.lease.rootConversationId === callerRoot;
     if (!ownsLease) {
-      throw new Error(`Cannot release Chrome: lease is held by '${state.lease.holderTitle}' ` + `(conversation://${state.lease.rootConversationId}). Pass --force to override.`);
+      throw new Error(`Cannot release Chrome: lease is held by '${sanitizeDisplayText(state.lease.holderTitle)}' ` + `(conversation://${state.lease.rootConversationId}). Pass --force to override.`);
     }
     const previousLease = state.lease;
     state.lease = null;
@@ -1040,8 +1475,9 @@ async function handleRelease(options = {}, deps = {}) {
     };
   }, {
     timeoutMs: ctx.config.lockTimeoutMs,
-    staleMs: ctx.config.lockStaleMs,
+    corruptGraceMs: ctx.config.corruptLockGraceMs,
     isPidAlive: ctx.isPidAlive,
+    nowMs: ctx.wallNowMs,
     sleep: ctx.sleep
   });
 }
@@ -1051,32 +1487,51 @@ async function handleEnqueue(options = {}, deps = {}) {
   if (!convId) {
     throw new Error("Unable to determine conversation ID; pass --conversation-id");
   }
-  const identity = await resolveIdentity(convId, ctx.lookup, ctx.env);
   const { lockPath, leasePath } = statePaths(ctx.env);
+  const snapshot = readState(leasePath);
+  const [identity, lookupMap] = await Promise.all([
+    resolveIdentity(convId, ctx.lookup, ctx.env),
+    prefetchLookups(collectLookupIds(snapshot), ctx.lookup, Math.min(ctx.config.httpTimeoutMs, 1500))
+  ]);
+  if (identity.lookupStatus === "not_found" || identity.archived) {
+    throw new Error(`Cannot enqueue missing or archived conversation '${convId}'`);
+  }
   return withFileLock(lockPath, async () => {
     const now = ctx.now();
     const rawState = readState(leasePath);
-    const { state } = await pruneState(rawState, now, ctx.config, ctx.lookup);
-    const { entry, position } = upsertWaiter(state, identity, now, ctx.config, options.note);
+    const { state } = applyPrune(rawState, now, ctx.config, lookupMap, {
+      snapshotLease: snapshot.lease
+    });
+    const effectiveRootId = identity.lookupStatus === "unreachable" ? matchOfflineRoot(state, convId) ?? identity.rootConversationId : identity.rootConversationId;
+    const effectiveIdentity = effectiveRootId === identity.rootConversationId ? identity : { ...identity, rootConversationId: effectiveRootId };
+    if (state.lease?.rootConversationId === effectiveRootId) {
+      throw new Error(`Cannot enqueue conversation '${effectiveRootId}': it already holds the active Chrome lease.`);
+    }
+    const upserted = upsertWaiter(state, effectiveIdentity, now, ctx.config, options.note);
+    if (!upserted) {
+      throw new Error(`Cannot enqueue: waiter queue is full (max ${MAX_WAITERS})`);
+    }
     writeState(leasePath, state);
     return {
       ok: true,
       statePath: leasePath,
-      position,
-      entry,
+      position: upserted.position,
+      entry: upserted.entry,
       lease: state.lease,
       reservation: state.reservation,
       waiters: state.waiters
     };
   }, {
     timeoutMs: ctx.config.lockTimeoutMs,
-    staleMs: ctx.config.lockStaleMs,
+    corruptGraceMs: ctx.config.corruptLockGraceMs,
     isPidAlive: ctx.isPidAlive,
+    nowMs: ctx.wallNowMs,
     sleep: ctx.sleep
   });
 }
 
 // src/cli.ts
+var MAX_STDIN_BYTES = 16 * 1024 * 1024;
 var USAGE = `Usage: browser-lease.mjs <command> [options]
 
 Hook commands (read JSON payload from stdin, fail open):
@@ -1094,12 +1549,19 @@ CLI commands (print JSON to stdout):
                                         Add or update your root conversation in waiter queue
   --help, -h                            Show this help text
 `;
-async function readStdinText() {
+async function readStdinText(maxBytes = MAX_STDIN_BYTES) {
   const chunks = [];
+  let total = 0;
   for await (const chunk of process.stdin) {
-    chunks.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk);
+    const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+    total += buf.byteLength;
+    if (total > maxBytes) {
+      process.stdin.destroy();
+      throw new Error(`stdin exceeds maximum allowed size (${maxBytes} bytes)`);
+    }
+    chunks.push(buf);
   }
-  return Buffer.concat(chunks).toString("utf8");
+  return Buffer.concat(chunks, total).toString("utf8");
 }
 function takeFlagValue(args, index, flag) {
   const arg = args[index] ?? "";
@@ -1117,9 +1579,9 @@ function takeFlagValue(args, index, flag) {
   return { value: val, next: index + 1 };
 }
 function parseIntFlag(raw, flag) {
-  const num = Number.parseInt(raw, 10);
-  if (!Number.isFinite(num)) {
-    throw new Error(`Flag ${flag} expects an integer, got: ${raw}`);
+  const num = parseStrictInt(raw);
+  if (num === null) {
+    throw new Error(`Flag ${flag} expects a base-10 integer, got: ${raw}`);
   }
   return num;
 }
@@ -1167,7 +1629,11 @@ async function runCli(argv) {
           force = true;
         } else if (arg === "--grace" || arg.startsWith("--grace=")) {
           const parsed = takeFlagValue(rest, i, "--grace");
-          graceSeconds = parseIntFlag(parsed.value, "--grace");
+          const grace = parseIntFlag(parsed.value, "--grace");
+          if (grace < 5 || grace > 300) {
+            throw new Error(`Flag --grace must be between 5 and 300 seconds, got: ${grace}`);
+          }
+          graceSeconds = grace;
           i = parsed.next;
         } else if (arg === "--from" || arg.startsWith("--from=")) {
           const parsed = takeFlagValue(rest, i, "--from");
@@ -1257,9 +1723,9 @@ async function runCli(argv) {
   }
 }
 runCli(process.argv.slice(2)).then((code) => {
-  process.exit(code);
+  process.exitCode = code;
 }, (err) => {
   process.stderr.write(`Error: ${err instanceof Error ? err.message : String(err)}
 `);
-  process.exit(1);
+  process.exitCode = 1;
 });

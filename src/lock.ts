@@ -1,13 +1,15 @@
 import { randomUUID } from "node:crypto";
 import {
+  chmodSync,
   closeSync,
   existsSync,
+  constants as fsConstants,
   fstatSync,
+  lstatSync,
   mkdirSync,
   openSync,
-  readFileSync,
+  readSync,
   renameSync,
-  statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -17,13 +19,25 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { ActiveLease, LeaseState, Reservation, WaiterEntry } from "./types";
 
 export const DEFAULT_LOCK_TIMEOUT_MS = 5_000;
-export const DEFAULT_LOCK_STALE_MS = 12_000;
+export const DEFAULT_CORRUPT_LOCK_GRACE_MS = 2_000;
+export const MAX_STATE_BYTES = 1_048_576;
+export const MAX_LOCK_BYTES = 65_536;
 const LOCK_RETRY_MS = 15;
+const WIN32_RETRY_BACKOFFS_MS = [10, 20, 40, 80, 120];
+const WIN32_TRANSIENT_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
 
 interface LockFileData {
   pid: number;
   token: string;
   createdAtMs: number;
+}
+
+interface SafeStat {
+  dev: number;
+  ino: number;
+  mtimeMs: number;
+  isFile: boolean;
+  isSymbolicLink: boolean;
 }
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
@@ -39,6 +53,36 @@ export function asNumber(value: unknown, fallback = 0): number {
   return Number.isFinite(num) ? num : fallback;
 }
 
+function errorCode(err: unknown): string | undefined {
+  return isRecord(err) && typeof err.code === "string" ? err.code : undefined;
+}
+
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function withWin32Retry<T>(fn: () => T): T {
+  let attempt = 0;
+  while (true) {
+    try {
+      return fn();
+    } catch (err) {
+      const code = errorCode(err);
+      const waitMs = WIN32_RETRY_BACKOFFS_MS[attempt];
+      if (
+        process.platform !== "win32" ||
+        !code ||
+        !WIN32_TRANSIENT_CODES.has(code) ||
+        waitMs === undefined
+      ) {
+        throw err;
+      }
+      sleepSync(waitMs);
+      attempt += 1;
+    }
+  }
+}
+
 export function defaultIsPidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) {
     return false;
@@ -46,7 +90,11 @@ export function defaultIsPidAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
-  } catch {
+  } catch (err) {
+    const code = errorCode(err);
+    if (code === "EPERM") {
+      return true;
+    }
     return false;
   }
 }
@@ -69,13 +117,30 @@ export function resolveStateDir(env: NodeJS.ProcessEnv = process.env): string {
   return path.join(os.homedir(), ".gemini", "runtime");
 }
 
+function ensureSafeStateDir(dir: string): void {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (process.platform === "win32") {
+    return;
+  }
+  const st = lstatSync(dir);
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new Error(`Unsafe browser-lease state directory (not a real directory): ${dir}`);
+  }
+  if (typeof process.getuid === "function" && st.uid !== process.getuid()) {
+    throw new Error(`Unsafe browser-lease state directory (foreign owner): ${dir}`);
+  }
+  if ((st.mode & 0o022) !== 0) {
+    chmodSync(dir, 0o700);
+  }
+}
+
 export function statePaths(env: NodeJS.ProcessEnv = process.env): {
   dir: string;
   lockPath: string;
   leasePath: string;
 } {
   const dir = resolveStateDir(env);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  ensureSafeStateDir(dir);
   return {
     dir,
     lockPath: path.join(dir, "agy-browser-lease.lock"),
@@ -90,6 +155,37 @@ export function emptyState(): LeaseState {
     reservation: null,
     waiters: [],
   };
+}
+
+function readRegularFileBounded(filePath: string, maxBytes: number): string {
+  const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+  const fd = withWin32Retry(() => openSync(filePath, flags));
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      throw new Error(`Expected regular file: ${filePath}`);
+    }
+    if (st.size > maxBytes) {
+      throw new Error(`File exceeds maximum size (${maxBytes} bytes): ${filePath}`);
+    }
+    const chunks: Buffer[] = [];
+    const buf = Buffer.allocUnsafe(Math.min(65_536, maxBytes + 1));
+    let total = 0;
+    while (true) {
+      const read = readSync(fd, buf, 0, Math.min(buf.length, maxBytes + 1 - total), null);
+      if (read === 0) {
+        break;
+      }
+      total += read;
+      if (total > maxBytes) {
+        throw new Error(`File exceeds maximum size (${maxBytes} bytes): ${filePath}`);
+      }
+      chunks.push(Buffer.from(buf.subarray(0, read)));
+    }
+    return Buffer.concat(chunks, total).toString("utf8");
+  } finally {
+    closeSync(fd);
+  }
 }
 
 function normalizeActiveLease(raw: unknown): ActiveLease | null {
@@ -154,32 +250,51 @@ function normalizeWaiter(raw: unknown): WaiterEntry | null {
 }
 
 export function readState(leasePath: string): LeaseState {
-  if (!existsSync(leasePath)) {
-    return emptyState();
-  }
+  let rawText: string;
   try {
-    const data: unknown = JSON.parse(readFileSync(leasePath, "utf8"));
-    if (!isRecord(data)) {
+    rawText = readRegularFileBounded(leasePath, MAX_STATE_BYTES);
+  } catch (err) {
+    if (errorCode(err) === "ENOENT") {
       return emptyState();
     }
-    if (data.version === 2) {
-      const waitersRaw = Array.isArray(data.waiters) ? data.waiters : [];
-      const waiters: WaiterEntry[] = [];
-      for (const item of waitersRaw) {
-        const waiter = normalizeWaiter(item);
-        if (waiter) {
-          waiters.push(waiter);
-        }
-      }
-      return {
-        version: 2,
-        lease: normalizeActiveLease(data.lease),
-        reservation: normalizeReservation(data.reservation),
-        waiters,
-      };
-    }
+    throw err;
+  }
 
-    // Upgrade legacy v1 flat lease JSON in-memory so an in-flight lease survives cutover.
+  let data: unknown;
+  try {
+    data = JSON.parse(rawText);
+  } catch (err) {
+    if (err instanceof SyntaxError) {
+      return emptyState();
+    }
+    throw err;
+  }
+
+  if (!isRecord(data)) {
+    return emptyState();
+  }
+  if (data.version !== undefined && data.version !== 2) {
+    throw new Error(`Unsupported lease state version: ${String(data.version)}`);
+  }
+  if (data.version === 2) {
+    const waitersRaw = Array.isArray(data.waiters) ? data.waiters : [];
+    const waiters: WaiterEntry[] = [];
+    for (const item of waitersRaw) {
+      const waiter = normalizeWaiter(item);
+      if (waiter) {
+        waiters.push(waiter);
+      }
+    }
+    return {
+      version: 2,
+      lease: normalizeActiveLease(data.lease),
+      reservation: normalizeReservation(data.reservation),
+      waiters,
+    };
+  }
+
+  // Upgrade legacy v1 flat lease JSON in-memory so an in-flight lease survives cutover.
+  if (typeof data.rootConversationId === "string" && data.rootConversationId.length > 0) {
     const legacy = normalizeActiveLease(data);
     if (legacy) {
       return {
@@ -189,34 +304,53 @@ export function readState(leasePath: string): LeaseState {
         waiters: [],
       };
     }
-    return emptyState();
-  } catch {
-    return emptyState();
   }
-}
-
-export function writeState(leasePath: string, state: LeaseState): void {
-  const tmpPath = `${leasePath}.${process.pid}.${randomUUID()}.tmp`;
-  writeFileSync(tmpPath, `${JSON.stringify(state, null, 2)}\n`, {
-    encoding: "utf8",
-    mode: 0o600,
-  });
-  renameSync(tmpPath, leasePath);
+  return emptyState();
 }
 
 function unlinkIfExists(filePath: string): void {
   try {
-    unlinkSync(filePath);
+    withWin32Retry(() => unlinkSync(filePath));
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+    if (errorCode(err) !== "ENOENT") {
       throw err;
     }
   }
 }
 
-function readLockData(lockPath: string): LockFileData | null {
+export function writeState(leasePath: string, state: LeaseState): void {
+  const tmpPath = `${leasePath}.${process.pid}.${randomUUID()}.tmp`;
+  const fd = openSync(tmpPath, "wx", 0o600);
   try {
-    const raw: unknown = JSON.parse(readFileSync(lockPath, "utf8"));
+    try {
+      writeFileSync(fd, `${JSON.stringify(state, null, 2)}\n`, "utf8");
+    } finally {
+      closeSync(fd);
+    }
+    withWin32Retry(() => renameSync(tmpPath, leasePath));
+  } catch (err) {
+    try {
+      unlinkIfExists(tmpPath);
+    } catch {
+      // Preserve original write/rename error.
+    }
+    throw err;
+  }
+}
+
+function readLockData(lockPath: string): LockFileData | null {
+  let rawText: string;
+  try {
+    rawText = readRegularFileBounded(lockPath, MAX_LOCK_BYTES);
+  } catch (err) {
+    const code = errorCode(err);
+    if (code === "ENOENT") {
+      return null;
+    }
+    throw err;
+  }
+  try {
+    const raw: unknown = JSON.parse(rawText);
     if (!isRecord(raw)) {
       return null;
     }
@@ -231,26 +365,33 @@ function readLockData(lockPath: string): LockFileData | null {
 }
 
 function isLockStatStale(
-  mtimeMs: number,
+  st: SafeStat,
   data: LockFileData | null,
+  nowMs: () => number,
   isPidAlive: (pid: number) => boolean,
-  staleMs: number,
+  corruptGraceMs: number,
 ): boolean {
   if (data) {
-    if (!isPidAlive(data.pid)) {
-      return true;
-    }
-    return Date.now() - data.createdAtMs > staleMs;
+    return !isPidAlive(data.pid);
   }
-  return Date.now() - mtimeMs > staleMs;
+  return nowMs() - st.mtimeMs > corruptGraceMs;
 }
 
-function statSafe(filePath: string): { dev: number; ino: number; mtimeMs: number } | null {
+function lstatSafe(filePath: string): SafeStat | null {
   try {
-    const st = statSync(filePath);
-    return { dev: st.dev, ino: st.ino, mtimeMs: st.mtimeMs };
-  } catch {
-    return null;
+    const st = lstatSync(filePath);
+    return {
+      dev: st.dev,
+      ino: st.ino,
+      mtimeMs: st.mtimeMs,
+      isFile: st.isFile(),
+      isSymbolicLink: st.isSymbolicLink(),
+    };
+  } catch (err) {
+    if (errorCode(err) === "ENOENT") {
+      return null;
+    }
+    throw err;
   }
 }
 
@@ -258,9 +399,10 @@ function unlinkIfSameFile(
   filePath: string,
   expected: { dev: number; ino: number },
   expectedToken?: string,
+  requireCorrupt = false,
 ): boolean {
-  const curStat = statSafe(filePath);
-  if (!curStat || curStat.dev !== expected.dev || curStat.ino !== expected.ino) {
+  const curStat = lstatSafe(filePath);
+  if (!curStat?.isFile || curStat.dev !== expected.dev || curStat.ino !== expected.ino) {
     return false;
   }
   if (expectedToken !== undefined) {
@@ -268,62 +410,102 @@ function unlinkIfSameFile(
     if (!curData || curData.token !== expectedToken) {
       return false;
     }
+  } else if (requireCorrupt) {
+    const curData = readLockData(filePath);
+    if (curData !== null) {
+      return false;
+    }
   }
   unlinkIfExists(filePath);
   return true;
 }
 
+function createLockFile(filePath: string, payload: LockFileData): { dev: number; ino: number } {
+  const fd = openSync(filePath, "wx", 0o600);
+  let closed = false;
+  let fileId: { dev: number; ino: number } | null = null;
+  const closeOnce = () => {
+    if (!closed) {
+      closed = true;
+      closeSync(fd);
+    }
+  };
+  try {
+    const st = fstatSync(fd);
+    fileId = { dev: st.dev, ino: st.ino };
+    writeFileSync(fd, JSON.stringify(payload), "utf8");
+    closeOnce();
+    return fileId;
+  } catch (err) {
+    try {
+      closeOnce();
+    } catch {
+      // Preserve original error before cleanup.
+    }
+    try {
+      if (fileId) {
+        unlinkIfSameFile(filePath, fileId);
+      } else {
+        unlinkIfExists(filePath);
+      }
+    } catch {
+      // Preserve original error.
+    }
+    throw err;
+  }
+}
+
 function tryReapStaleLock(
   lockPath: string,
-  origStat: { dev: number; ino: number; mtimeMs: number },
+  origStat: SafeStat,
+  origData: LockFileData | null,
+  nowMs: () => number,
   isPidAlive: (pid: number) => boolean,
-  staleMs: number,
+  corruptGraceMs: number,
 ): boolean {
   const reapPath = `${lockPath}.reap`;
   const reapToken = randomUUID();
   let reapId: { dev: number; ino: number };
   try {
-    const rfd = openSync(reapPath, "wx", 0o600);
-    try {
-      const rst = fstatSync(rfd);
-      reapId = { dev: rst.dev, ino: rst.ino };
-      const payload: LockFileData = {
-        pid: process.pid,
-        token: reapToken,
-        createdAtMs: Date.now(),
-      };
-      writeFileSync(rfd, JSON.stringify(payload), "utf8");
-    } finally {
-      closeSync(rfd);
-    }
+    reapId = createLockFile(reapPath, {
+      pid: process.pid,
+      token: reapToken,
+      createdAtMs: nowMs(),
+    });
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "EEXIST") {
+    if (errorCode(err) !== "EEXIST") {
       throw err;
     }
-    const existingReap = statSafe(reapPath);
-    if (
-      existingReap &&
-      isLockStatStale(existingReap.mtimeMs, readLockData(reapPath), isPidAlive, staleMs)
-    ) {
-      unlinkIfSameFile(reapPath, existingReap);
+    const existingReap = lstatSafe(reapPath);
+    if (!existingReap) {
+      return false;
+    }
+    if (!existingReap.isFile) {
+      throw new Error(`Unsafe lock reaper path (not a regular file): ${reapPath}`);
+    }
+    const existingReapData = readLockData(reapPath);
+    if (isLockStatStale(existingReap, existingReapData, nowMs, isPidAlive, corruptGraceMs)) {
+      unlinkIfSameFile(reapPath, existingReap, existingReapData?.token, existingReapData === null);
     }
     return false;
   }
 
   try {
-    const curStat = statSafe(lockPath);
+    const curStat = lstatSafe(lockPath);
     if (!curStat) {
       return true;
+    }
+    if (!curStat.isFile) {
+      throw new Error(`Unsafe lock path (not a regular file): ${lockPath}`);
     }
     if (curStat.dev !== origStat.dev || curStat.ino !== origStat.ino) {
       return false;
     }
     const curData = readLockData(lockPath);
-    if (!isLockStatStale(curStat.mtimeMs, curData, isPidAlive, staleMs)) {
+    if (!isLockStatStale(curStat, curData, nowMs, isPidAlive, corruptGraceMs)) {
       return false;
     }
-    unlinkIfExists(lockPath);
-    return true;
+    return unlinkIfSameFile(lockPath, origStat, origData?.token, origData === null);
   } finally {
     unlinkIfSameFile(reapPath, reapId, reapToken);
   }
@@ -334,52 +516,51 @@ export async function withFileLock<T>(
   fn: () => Promise<T>,
   options: {
     timeoutMs?: number;
-    staleMs?: number;
+    corruptGraceMs?: number;
     isPidAlive?: (pid: number) => boolean;
+    nowMs?: () => number;
     sleep?: (ms: number) => Promise<void>;
   } = {},
 ): Promise<T> {
   const timeoutMs = options.timeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS;
-  const staleMs = options.staleMs ?? DEFAULT_LOCK_STALE_MS;
+  const corruptGraceMs = options.corruptGraceMs ?? DEFAULT_CORRUPT_LOCK_GRACE_MS;
   const isPidAlive = options.isPidAlive ?? defaultIsPidAlive;
+  const nowMs = options.nowMs ?? (() => Date.now());
   const sleep = options.sleep ?? ((ms: number) => delay(ms));
-  const deadline = Date.now() + timeoutMs;
+  const deadline = nowMs() + timeoutMs;
   const token = randomUUID();
   let acquired = false;
   let myFileId: { dev: number; ino: number } | null = null;
+  let attempts = 0;
 
   while (!acquired) {
+    if (attempts > 0 && nowMs() >= deadline) {
+      throw new Error(`Timed out acquiring lock: ${lockPath}`);
+    }
+    attempts += 1;
+
     try {
-      const fd = openSync(lockPath, "wx", 0o600);
-      try {
-        const st = fstatSync(fd);
-        myFileId = { dev: st.dev, ino: st.ino };
-        const payload: LockFileData = {
-          pid: process.pid,
-          token,
-          createdAtMs: Date.now(),
-        };
-        writeFileSync(fd, JSON.stringify(payload), "utf8");
-      } finally {
-        closeSync(fd);
-      }
+      myFileId = createLockFile(lockPath, {
+        pid: process.pid,
+        token,
+        createdAtMs: nowMs(),
+      });
       acquired = true;
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "EEXIST") {
+      if (errorCode(err) !== "EEXIST") {
         throw err;
       }
-      const existingStat = statSafe(lockPath);
+      const existingStat = lstatSafe(lockPath);
       if (existingStat) {
-        const existingData = readLockData(lockPath);
-        if (isLockStatStale(existingStat.mtimeMs, existingData, isPidAlive, staleMs)) {
-          if (tryReapStaleLock(lockPath, existingStat, isPidAlive, staleMs)) {
-            continue;
-          }
+        if (!existingStat.isFile) {
+          throw new Error(`Unsafe lock path (not a regular file): ${lockPath}`);
         }
-      } else {
-        continue;
+        const existingData = readLockData(lockPath);
+        if (isLockStatStale(existingStat, existingData, nowMs, isPidAlive, corruptGraceMs)) {
+          tryReapStaleLock(lockPath, existingStat, existingData, nowMs, isPidAlive, corruptGraceMs);
+        }
       }
-      if (Date.now() >= deadline) {
+      if (nowMs() >= deadline) {
         throw new Error(`Timed out acquiring lock: ${lockPath}`);
       }
       await sleep(LOCK_RETRY_MS);

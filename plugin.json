@@ -1,7 +1,7 @@
 {
   "name": "browser-lease",
   "displayName": "Browser Lease",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Peer-coordinated shared Chrome browser lease and FIFO waiter queue for Antigravity (CLI, IDE, App). Serializes concurrent conversations and subagents sharing Chrome DevTools MCP.",
   "logo": "assets/logo.svg",
   "author": {

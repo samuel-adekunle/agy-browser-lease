@@ -1,6 +1,6 @@
 {
   "name": "agy-browser-lease",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Peer-coordinated shared Chrome browser lease and FIFO waiter queue plugin for Antigravity.",
   "license": "MIT",
   "type": "module",

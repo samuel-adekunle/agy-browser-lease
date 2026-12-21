@@ -8,9 +8,12 @@ import {
   handleStatus,
   handleStop,
   handleYield,
+  parseStrictInt,
 } from "./lease";
 import { isRecord } from "./lock";
 import type { HookPayload, LeaseDecision } from "./types";
+
+const MAX_STDIN_BYTES = 16 * 1024 * 1024;
 
 const USAGE = `Usage: browser-lease.mjs <command> [options]
 
@@ -30,12 +33,19 @@ CLI commands (print JSON to stdout):
   --help, -h                            Show this help text
 `;
 
-async function readStdinText(): Promise<string> {
+async function readStdinText(maxBytes = MAX_STDIN_BYTES): Promise<string> {
   const chunks: Buffer[] = [];
+  let total = 0;
   for await (const chunk of process.stdin) {
-    chunks.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : (chunk as Buffer));
+    const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : (chunk as Buffer);
+    total += buf.byteLength;
+    if (total > maxBytes) {
+      process.stdin.destroy();
+      throw new Error(`stdin exceeds maximum allowed size (${maxBytes} bytes)`);
+    }
+    chunks.push(buf);
   }
-  return Buffer.concat(chunks).toString("utf8");
+  return Buffer.concat(chunks, total).toString("utf8");
 }
 
 function takeFlagValue(
@@ -59,9 +69,9 @@ function takeFlagValue(
 }
 
 function parseIntFlag(raw: string, flag: string): number {
-  const num = Number.parseInt(raw, 10);
-  if (!Number.isFinite(num)) {
-    throw new Error(`Flag ${flag} expects an integer, got: ${raw}`);
+  const num = parseStrictInt(raw);
+  if (num === null) {
+    throw new Error(`Flag ${flag} expects a base-10 integer, got: ${raw}`);
   }
   return num;
 }
@@ -114,7 +124,11 @@ async function runCli(argv: string[]): Promise<number> {
           force = true;
         } else if (arg === "--grace" || arg.startsWith("--grace=")) {
           const parsed = takeFlagValue(rest, i, "--grace");
-          graceSeconds = parseIntFlag(parsed.value, "--grace");
+          const grace = parseIntFlag(parsed.value, "--grace");
+          if (grace < 5 || grace > 300) {
+            throw new Error(`Flag --grace must be between 5 and 300 seconds, got: ${grace}`);
+          }
+          graceSeconds = grace;
           i = parsed.next;
         } else if (arg === "--from" || arg.startsWith("--from=")) {
           const parsed = takeFlagValue(rest, i, "--from");
@@ -205,10 +219,10 @@ async function runCli(argv: string[]): Promise<number> {
 
 runCli(process.argv.slice(2)).then(
   (code) => {
-    process.exit(code);
+    process.exitCode = code;
   },
   (err) => {
     process.stderr.write(`Error: ${err instanceof Error ? err.message : String(err)}\n`);
-    process.exit(1);
+    process.exitCode = 1;
   },
 );

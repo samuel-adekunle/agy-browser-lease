@@ -59,6 +59,7 @@ export interface ResolvedIdentity {
   title: string;
   runState: string;
   archived: boolean;
+  lookupStatus: "ok" | "not_found" | "unreachable";
 }
 
 export interface DaemonEndpoint {
@@ -73,7 +74,7 @@ export interface LeaseConfig {
   waiterTtlSeconds: number;
   pollIntervalMs: number;
   lockTimeoutMs: number;
-  lockStaleMs: number;
+  corruptLockGraceMs: number;
   httpTimeoutMs: number;
 }
 
@@ -126,6 +127,8 @@ export interface YieldResult {
   rootConversationId: string;
   removedWaiter: boolean;
   clearedReservation: boolean;
+  promotedReservation: Reservation | null;
+  nextWaiter: WaiterEntry | null;
   waiters: WaiterEntry[];
 }
 

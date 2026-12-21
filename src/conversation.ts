@@ -10,6 +10,7 @@ import type {
 } from "./types";
 
 export const DEFAULT_HTTP_TIMEOUT_MS = 1500;
+const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 
 export const DEFAULT_DAEMON_INFO_PATH = path.join(
   os.homedir(),
@@ -19,6 +20,38 @@ export const DEFAULT_DAEMON_INFO_PATH = path.join(
   "cli-server.json",
 );
 
+function parseLoopbackBaseUrl(rawAddr: string): string | null {
+  const candidate = rawAddr.includes("://") ? rawAddr : `http://${rawAddr}`;
+  let url: URL;
+  try {
+    url = new URL(candidate);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    return null;
+  }
+  if (!LOOPBACK_HOSTNAMES.has(url.hostname)) {
+    return null;
+  }
+  if (url.username || url.password || url.search || url.hash) {
+    return null;
+  }
+  if (url.pathname !== "/" && url.pathname !== "") {
+    return null;
+  }
+  if (url.port) {
+    if (!/^\d+$/.test(url.port)) {
+      return null;
+    }
+    const port = Number(url.port);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      return null;
+    }
+  }
+  return url.origin;
+}
+
 export function resolveDaemonEndpoint(
   env: NodeJS.ProcessEnv = process.env,
   daemonInfoPath: string = DEFAULT_DAEMON_INFO_PATH,
@@ -26,9 +59,14 @@ export function resolveDaemonEndpoint(
 ): DaemonEndpoint | null {
   const addr = env.ANTIGRAVITY_LS_ADDRESS?.trim();
   const token = env.ANTIGRAVITY_CSRF_TOKEN?.trim();
-  if (addr && token) {
-    const baseUrl =
-      addr.startsWith("http://") || addr.startsWith("https://") ? addr : `http://${addr}`;
+  if (addr || token) {
+    if (!addr || !token) {
+      return null;
+    }
+    const baseUrl = parseLoopbackBaseUrl(addr);
+    if (!baseUrl) {
+      return null;
+    }
     return { baseUrl, token };
   }
   try {
@@ -38,13 +76,14 @@ export function resolveDaemonEndpoint(
     }
     const pid = raw.pid;
     const port = Number(raw.port);
-    const csrf = asString(raw.csrfToken);
+    const csrf = asString(raw.csrfToken).trim();
     if (
       typeof pid === "number" &&
       Number.isInteger(pid) &&
       pid > 0 &&
       Number.isInteger(port) &&
-      port > 0 &&
+      port >= 1 &&
+      port <= 65535 &&
       csrf &&
       isPidAlive(pid)
     ) {
@@ -78,10 +117,12 @@ export async function fetchConversation(
           "x-antigravity-csrf-token": endpoint.token,
         },
         body: JSON.stringify({ conversationId: convId }),
+        redirect: "error",
         signal: AbortSignal.timeout(timeoutMs),
       },
     );
     if (response.status === 404) {
+      await response.body?.cancel().catch(() => {});
       return { status: "not_found" };
     }
     if (!response.ok) {
@@ -91,7 +132,7 @@ export async function fetchConversation(
           return { status: "not_found" };
         }
       } catch {
-        // Ignore unparseable error body and treat endpoint response as unreachable.
+        await response.body?.cancel().catch(() => {});
       }
       return { status: "unreachable" };
     }
@@ -110,15 +151,26 @@ export function createCachedLookup(
   ttlMs = 1000,
 ): (convId: string) => Promise<ConversationLookup> {
   const cache = new Map<string, { value: ConversationLookup; expiresAtMs: number }>();
+  const inFlight = new Map<string, Promise<ConversationLookup>>();
   return async (convId: string): Promise<ConversationLookup> => {
-    const now = Date.now();
     const cached = cache.get(convId);
-    if (cached && cached.expiresAtMs > now) {
+    if (cached && cached.expiresAtMs > Date.now()) {
       return cached.value;
     }
-    const value = await inner(convId);
-    cache.set(convId, { value, expiresAtMs: now + ttlMs });
-    return value;
+    const pending = inFlight.get(convId);
+    if (pending) {
+      return pending;
+    }
+    const promise = inner(convId)
+      .then((value) => {
+        cache.set(convId, { value, expiresAtMs: Date.now() + ttlMs });
+        return value;
+      })
+      .finally(() => {
+        inFlight.delete(convId);
+      });
+    inFlight.set(convId, promise);
+    return promise;
   };
 }
 
@@ -158,6 +210,7 @@ export async function resolveIdentity(
       title,
       runState,
       archived,
+      lookupStatus: "ok",
     };
   }
 
@@ -171,5 +224,6 @@ export async function resolveIdentity(
     title: fallback,
     runState: "",
     archived: false,
+    lookupStatus: res.status,
   };
 }

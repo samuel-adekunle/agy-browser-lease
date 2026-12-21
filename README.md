@@ -33,7 +33,15 @@ runtime or `npm install` is needed by end users because `hooks/browser-lease.mjs
 is committed as a zero-dependency Node ESM bundle.
 
 ```bash
-agy plugin install https://github.com/samuel-adekunle/agy-browser-lease
+git clone --depth 1 https://github.com/samuel-adekunle/agy-browser-lease /tmp/agy-browser-lease
+agy plugin install /tmp/agy-browser-lease
+rm -rf /tmp/agy-browser-lease
+```
+
+To validate the repository remotely without installing:
+
+```bash
+agy plugin validate https://github.com/samuel-adekunle/agy-browser-lease --strict
 ```
 
 Verify installation:
@@ -51,7 +59,7 @@ All timings can be overridden via environment variables:
 | :--- | :--- | :--- |
 | `AGY_BROWSER_LEASE_DIR` | `XDG_RUNTIME_DIR`, `/run/user/$UID` (Linux if present), else `~/.gemini/runtime` | Directory holding `agy-browser-lease.json` and `agy-browser-lease.lock` |
 | `AGY_BROWSER_LEASE_TTL_SECONDS` | `300` | Min `15`. Renewable TTL for an active lease |
-| `AGY_BROWSER_LEASE_WAIT_MS` | `8000` | `0` to `15000`. Set `0` to deny immediately |
+| `AGY_BROWSER_LEASE_WAIT_MS` | `8000` | `0` to `12000`. Set `0` to deny immediately |
 | `AGY_BROWSER_LEASE_GRACE_SECONDS` | `45` | `5` to `300`. Reservation window for the next waiter on release or `handoff` |
 | `AGY_BROWSER_LEASE_WAITER_TTL_SECONDS` | `900` | `60` to `7200`. Expiry for idle waiters |
 
@@ -59,10 +67,10 @@ All timings can be overridden via environment variables:
 
 ```bash
 node ~/.gemini/config/plugins/browser-lease/hooks/browser-lease.mjs status
-node ~/.gemini/config/plugins/browser-lease/hooks/browser-lease.mjs handoff <targetConversationId> [--grace <sec>] [--force]
-node ~/.gemini/config/plugins/browser-lease/hooks/browser-lease.mjs yield
-node ~/.gemini/config/plugins/browser-lease/hooks/browser-lease.mjs release [--force]
-node ~/.gemini/config/plugins/browser-lease/hooks/browser-lease.mjs enqueue [--note "<text>"]
+node ~/.gemini/config/plugins/browser-lease/hooks/browser-lease.mjs handoff <targetConversationId> [--grace <sec>] [--from <id>] [--force]
+node ~/.gemini/config/plugins/browser-lease/hooks/browser-lease.mjs yield [--conversation-id <id>]
+node ~/.gemini/config/plugins/browser-lease/hooks/browser-lease.mjs release [--conversation-id <id>] [--force]
+node ~/.gemini/config/plugins/browser-lease/hooks/browser-lease.mjs enqueue [--note "<text>"] [--conversation-id <id>]
 ```
 
 ## How It Works

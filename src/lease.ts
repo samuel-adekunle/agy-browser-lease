@@ -10,7 +10,7 @@ import {
 } from "./conversation";
 import {
   asString,
-  DEFAULT_LOCK_STALE_MS,
+  DEFAULT_CORRUPT_LOCK_GRACE_MS,
   DEFAULT_LOCK_TIMEOUT_MS,
   defaultIsPidAlive,
   isRecord,
@@ -42,8 +42,23 @@ export const DEFAULT_WAIT_MS = 8000;
 export const DEFAULT_RESERVATION_GRACE_SECONDS = 45;
 export const DEFAULT_WAITER_TTL_SECONDS = 900;
 export const DEFAULT_POLL_INTERVAL_MS = 250;
+export const MAX_WAITERS = 64;
+export const MAX_NOTE_LENGTH = 500;
+export const MAX_DISPLAY_TITLE_LENGTH = 100;
 
-function parseBoundedInt(
+export function parseStrictInt(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!/^-?\d+$/.test(trimmed)) {
+    return null;
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed)) {
+    return null;
+  }
+  return parsed;
+}
+
+function parseBoundedEnvInt(
   raw: string | undefined,
   fallback: number,
   min: number,
@@ -52,11 +67,27 @@ function parseBoundedInt(
   if (!raw?.trim()) {
     return fallback;
   }
-  const parsed = Number.parseInt(raw.trim(), 10);
-  if (!Number.isFinite(parsed)) {
+  const parsed = parseStrictInt(raw);
+  if (parsed === null) {
     return fallback;
   }
   return Math.min(max, Math.max(min, parsed));
+}
+
+function validateOverrideInt(
+  value: number | undefined,
+  fallback: number,
+  name: string,
+  min: number,
+  max: number,
+): number {
+  if (value === undefined) {
+    return fallback;
+  }
+  if (!Number.isInteger(value) || value < min || value > max) {
+    throw new Error(`Invalid config ${name}: expected integer in [${min}, ${max}], got ${value}`);
+  }
+  return value;
 }
 
 export function resolveConfig(
@@ -64,36 +95,77 @@ export function resolveConfig(
   overrides: Partial<LeaseConfig> = {},
 ): LeaseConfig {
   return {
-    ttlSeconds:
-      overrides.ttlSeconds ??
-      parseBoundedInt(
+    ttlSeconds: validateOverrideInt(
+      overrides.ttlSeconds,
+      parseBoundedEnvInt(
         env.AGY_BROWSER_LEASE_TTL_SECONDS,
         DEFAULT_LEASE_TTL_SECONDS,
         15,
         Number.MAX_SAFE_INTEGER,
       ),
-    waitMs:
-      overrides.waitMs ?? parseBoundedInt(env.AGY_BROWSER_LEASE_WAIT_MS, DEFAULT_WAIT_MS, 0, 15000),
-    graceSeconds:
-      overrides.graceSeconds ??
-      parseBoundedInt(
+      "ttlSeconds",
+      15,
+      Number.MAX_SAFE_INTEGER,
+    ),
+    waitMs: validateOverrideInt(
+      overrides.waitMs,
+      parseBoundedEnvInt(env.AGY_BROWSER_LEASE_WAIT_MS, DEFAULT_WAIT_MS, 0, 12_000),
+      "waitMs",
+      0,
+      12_000,
+    ),
+    graceSeconds: validateOverrideInt(
+      overrides.graceSeconds,
+      parseBoundedEnvInt(
         env.AGY_BROWSER_LEASE_GRACE_SECONDS,
         DEFAULT_RESERVATION_GRACE_SECONDS,
         5,
         300,
       ),
-    waiterTtlSeconds:
-      overrides.waiterTtlSeconds ??
-      parseBoundedInt(
+      "graceSeconds",
+      5,
+      300,
+    ),
+    waiterTtlSeconds: validateOverrideInt(
+      overrides.waiterTtlSeconds,
+      parseBoundedEnvInt(
         env.AGY_BROWSER_LEASE_WAITER_TTL_SECONDS,
         DEFAULT_WAITER_TTL_SECONDS,
         60,
         7200,
       ),
-    pollIntervalMs: overrides.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS,
-    lockTimeoutMs: overrides.lockTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS,
-    lockStaleMs: overrides.lockStaleMs ?? DEFAULT_LOCK_STALE_MS,
-    httpTimeoutMs: overrides.httpTimeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS,
+      "waiterTtlSeconds",
+      60,
+      7200,
+    ),
+    pollIntervalMs: validateOverrideInt(
+      overrides.pollIntervalMs,
+      DEFAULT_POLL_INTERVAL_MS,
+      "pollIntervalMs",
+      10,
+      5000,
+    ),
+    lockTimeoutMs: validateOverrideInt(
+      overrides.lockTimeoutMs,
+      DEFAULT_LOCK_TIMEOUT_MS,
+      "lockTimeoutMs",
+      100,
+      60_000,
+    ),
+    corruptLockGraceMs: validateOverrideInt(
+      overrides.corruptLockGraceMs,
+      DEFAULT_CORRUPT_LOCK_GRACE_MS,
+      "corruptLockGraceMs",
+      100,
+      60_000,
+    ),
+    httpTimeoutMs: validateOverrideInt(
+      overrides.httpTimeoutMs,
+      DEFAULT_HTTP_TIMEOUT_MS,
+      "httpTimeoutMs",
+      100,
+      15_000,
+    ),
   };
 }
 
@@ -105,21 +177,49 @@ export function defaultScriptPath(): string {
   }
 }
 
+export function sanitizeDisplayText(text: string, maxLen = MAX_DISPLAY_TITLE_LENGTH): string {
+  let cleaned = "";
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      cleaned += " ";
+    } else if (text[i] === "'") {
+      cleaned += "`";
+    } else {
+      cleaned += text[i];
+    }
+  }
+  const normalized = cleaned.replace(/\s+/g, " ").trim();
+  if (normalized.length <= maxLen) {
+    return normalized;
+  }
+  return `${normalized.slice(0, Math.max(1, maxLen - 3))}...`;
+}
+
+export function shellQuotePath(filePath: string): string {
+  if (process.platform === "win32") {
+    return `"${filePath.replaceAll('"', '\\"')}"`;
+  }
+  return `'${filePath.replaceAll("'", "'\\''")}'`;
+}
+
 function makeDepsContext(deps: LeaseDeps) {
   const env = deps.env ?? process.env;
   const config = resolveConfig(env, deps.config);
   const now = deps.now ?? (() => Date.now() / 1000);
-  const nowMs = deps.nowMs ?? (() => Date.now());
+  const monoNowMs = deps.nowMs ?? (() => performance.now());
+  const wallNowMs = deps.nowMs ?? (() => Date.now());
   const sleep = deps.sleep ?? ((ms: number) => delay(ms));
   const isPidAlive = deps.isPidAlive ?? defaultIsPidAlive;
   const daemonInfoPath = deps.daemonInfoPath ?? DEFAULT_DAEMON_INFO_PATH;
   const scriptPath = path.resolve(deps.scriptPath ?? defaultScriptPath());
+  const effectiveHttpTimeoutMs = Math.min(config.httpTimeoutMs, 1500);
   const lookup =
     deps.lookupConversation ??
     createCachedLookup((id: string) =>
-      fetchConversation(id, env, daemonInfoPath, isPidAlive, config.httpTimeoutMs),
+      fetchConversation(id, env, daemonInfoPath, isPidAlive, effectiveHttpTimeoutMs),
     );
-  return { env, config, now, nowMs, sleep, isPidAlive, scriptPath, lookup };
+  return { env, config, now, monoNowMs, wallNowMs, sleep, isPidAlive, scriptPath, lookup };
 }
 
 function isArchivedOrMissing(res: ConversationLookup): boolean {
@@ -136,6 +236,64 @@ function isArchivedOrMissing(res: ConversationLookup): boolean {
   return false;
 }
 
+function collectLookupIds(state: LeaseState): string[] {
+  const ids = new Set<string>();
+  if (state.lease) {
+    if (state.lease.conversationId) {
+      ids.add(state.lease.conversationId);
+    }
+    if (state.lease.rootConversationId) {
+      ids.add(state.lease.rootConversationId);
+    }
+  }
+  if (state.reservation?.rootConversationId) {
+    ids.add(state.reservation.rootConversationId);
+  }
+  for (const w of state.waiters) {
+    if (w.rootConversationId) {
+      ids.add(w.rootConversationId);
+    }
+  }
+  return [...ids];
+}
+
+async function prefetchLookups(
+  ids: string[],
+  lookup: (id: string) => Promise<ConversationLookup>,
+  budgetMs: number,
+): Promise<Map<string, ConversationLookup>> {
+  const results = new Map<string, ConversationLookup>();
+  if (ids.length === 0) {
+    return results;
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, budgetMs);
+  });
+  const allLookups = Promise.all(
+    ids.map(async (id) => {
+      try {
+        const res = await lookup(id);
+        results.set(id, res);
+      } catch {
+        results.set(id, { status: "unreachable" });
+      }
+    }),
+  ).then(() => {});
+  try {
+    await Promise.race([allLookups, timeoutPromise]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+  return results;
+}
+
+function lookupFromMap(lookupMap: Map<string, ConversationLookup>, id: string): ConversationLookup {
+  return lookupMap.get(id) ?? { status: "unreachable" };
+}
+
 function promoteNextWaiter(
   state: LeaseState,
   grantedByRootId: string,
@@ -147,6 +305,7 @@ function promoteNextWaiter(
     state.reservation = null;
     return null;
   }
+  next.expiresAt = Math.max(next.expiresAt, now + graceSeconds);
   const reservation: Reservation = {
     rootConversationId: next.rootConversationId,
     title: next.title,
@@ -158,7 +317,11 @@ function promoteNextWaiter(
   return reservation;
 }
 
-function sortAndDedupWaiters(waiters: WaiterEntry[]): WaiterEntry[] {
+function sortAndDedupWaiters(waiters: WaiterEntry[]): {
+  waiters: WaiterEntry[];
+  changed: boolean;
+} {
+  const origOrder = waiters.map((w) => w.rootConversationId);
   const byRoot = new Map<string, WaiterEntry>();
   for (const w of waiters) {
     const prev = byRoot.get(w.rootConversationId);
@@ -171,17 +334,40 @@ function sortAndDedupWaiters(waiters: WaiterEntry[]): WaiterEntry[] {
     const merged: WaiterEntry = keepNew
       ? { ...w, enqueuedAt: earliest }
       : { ...prev, enqueuedAt: earliest };
+    if (merged.note === undefined) {
+      const fallbackNote = prev.note ?? w.note;
+      if (fallbackNote !== undefined) {
+        merged.note = fallbackNote;
+      }
+    }
     byRoot.set(w.rootConversationId, merged);
   }
-  return [...byRoot.values()].sort((a, b) => a.enqueuedAt - b.enqueuedAt);
+  const sorted = [...byRoot.values()].sort((a, b) => a.enqueuedAt - b.enqueuedAt);
+  const changed =
+    sorted.length !== origOrder.length ||
+    sorted.some((w, idx) => w.rootConversationId !== origOrder[idx]);
+  return { waiters: sorted, changed };
 }
 
-export async function pruneState(
+function snapshotLeaseMatches(
+  snapshotLease: ActiveLease | null,
+  currentLease: ActiveLease,
+): boolean {
+  return (
+    snapshotLease !== null &&
+    snapshotLease.conversationId === currentLease.conversationId &&
+    snapshotLease.acquiredAt === currentLease.acquiredAt &&
+    snapshotLease.renewedAt === currentLease.renewedAt
+  );
+}
+
+export function applyPrune(
   state: LeaseState,
   now: number,
   config: LeaseConfig,
-  lookup: (id: string) => Promise<ConversationLookup>,
-): Promise<{ state: LeaseState; changed: boolean; leaseStateLabel: string }> {
+  lookupMap: Map<string, ConversationLookup>,
+  options?: { snapshotLease?: ActiveLease | null },
+): { state: LeaseState; changed: boolean; leaseStateLabel: string } {
   let changed = false;
   let reapedLeaseRootId: string | null = null;
   let expiredReservationRootId: string | null = null;
@@ -195,26 +381,47 @@ export async function pruneState(
       leaseStateLabel = "EXPIRED";
       changed = true;
     } else {
-      const res = await lookup(lease.conversationId);
-      if (isArchivedOrMissing(res)) {
+      const leaseMatchesSnapshot =
+        options?.snapshotLease === undefined || snapshotLeaseMatches(options.snapshotLease, lease);
+      const convRes = lookupFromMap(lookupMap, lease.conversationId);
+      const rootRes =
+        lease.conversationId !== lease.rootConversationId
+          ? lookupFromMap(lookupMap, lease.rootConversationId)
+          : convRes;
+      if (leaseMatchesSnapshot && isArchivedOrMissing(convRes)) {
         reapedLeaseRootId = lease.rootConversationId;
         state.lease = null;
-        leaseStateLabel = res.status === "not_found" ? "NOT_FOUND" : "ARCHIVED";
+        leaseStateLabel = convRes.status === "not_found" ? "NOT_FOUND" : "ARCHIVED";
         changed = true;
-      } else if (res.status === "ok") {
-        const st = isRecord(res.info.state) ? res.info.state : {};
+      } else if (
+        leaseMatchesSnapshot &&
+        lease.conversationId !== lease.rootConversationId &&
+        isArchivedOrMissing(rootRes)
+      ) {
+        reapedLeaseRootId = lease.rootConversationId;
+        state.lease = null;
+        leaseStateLabel = rootRes.status === "not_found" ? "NOT_FOUND" : "ARCHIVED";
+        changed = true;
+      } else if (leaseMatchesSnapshot && convRes.status === "ok") {
+        const st = isRecord(convRes.info.state) ? convRes.info.state : {};
         const runState = asString(st.runState);
-        if (runState !== "RUN_STATE_RUNNING") {
+        // Preserve lease if runState is unexpectedly omitted on HTTP 200; daemon explicitly sends RUN_STATE_IDLE.
+        if (runState && runState !== "RUN_STATE_RUNNING") {
           reapedLeaseRootId = lease.rootConversationId;
           state.lease = null;
-          leaseStateLabel = runState || "IDLE";
+          leaseStateLabel = runState;
           changed = true;
         } else {
-          leaseStateLabel = runState;
-          const ann = isRecord(res.info.annotations) ? res.info.annotations : {};
+          leaseStateLabel = runState || "UNKNOWN";
+          const ann = isRecord(convRes.info.annotations) ? convRes.info.annotations : {};
           const freshTitle = asString(ann.title) || asString(st.summary);
-          if (lease.conversationId === lease.rootConversationId && freshTitle) {
+          if (
+            lease.conversationId === lease.rootConversationId &&
+            freshTitle &&
+            freshTitle !== lease.holderTitle
+          ) {
             lease.holderTitle = freshTitle;
+            changed = true;
           }
         }
       } else {
@@ -230,7 +437,7 @@ export async function pruneState(
       state.reservation = null;
       changed = true;
     } else {
-      const res = await lookup(reservation.rootConversationId);
+      const res = lookupFromMap(lookupMap, reservation.rootConversationId);
       // Never clear a reservation on RUN_STATE_IDLE; waiters intentionally go idle while standing by.
       if (isArchivedOrMissing(res)) {
         expiredReservationRootId = reservation.rootConversationId;
@@ -240,12 +447,12 @@ export async function pruneState(
     }
   }
 
-  const deduped = sortAndDedupWaiters(state.waiters);
-  if (deduped.length !== state.waiters.length) {
+  const dedup = sortAndDedupWaiters(state.waiters);
+  if (dedup.changed) {
     changed = true;
   }
   const activeWaiters: WaiterEntry[] = [];
-  for (const waiter of deduped) {
+  for (const waiter of dedup.waiters) {
     if (waiter.expiresAt <= now) {
       changed = true;
       continue;
@@ -259,7 +466,7 @@ export async function pruneState(
       continue;
     }
     // Waiters intentionally go RUN_STATE_IDLE while awaiting a send_message ping; only prune on TTL, not_found, or archived.
-    const wRes = await lookup(waiter.rootConversationId);
+    const wRes = lookupFromMap(lookupMap, waiter.rootConversationId);
     if (isArchivedOrMissing(wRes)) {
       changed = true;
       continue;
@@ -268,14 +475,40 @@ export async function pruneState(
   }
   state.waiters = activeWaiters;
 
-  if (reapedLeaseRootId !== null && state.lease === null && state.reservation === null) {
-    if (state.waiters.length > 0) {
-      promoteNextWaiter(state, reapedLeaseRootId, now, config.graceSeconds);
-      changed = true;
-    }
+  if (
+    (reapedLeaseRootId !== null || expiredReservationRootId !== null) &&
+    state.lease === null &&
+    state.reservation === null &&
+    state.waiters.length > 0
+  ) {
+    promoteNextWaiter(
+      state,
+      reapedLeaseRootId ?? expiredReservationRootId ?? "",
+      now,
+      config.graceSeconds,
+    );
+    changed = true;
   }
 
   return { state, changed, leaseStateLabel };
+}
+
+export async function pruneState(
+  state: LeaseState,
+  now: number,
+  config: LeaseConfig,
+  lookup: (id: string) => Promise<ConversationLookup>,
+): Promise<{ state: LeaseState; changed: boolean; leaseStateLabel: string }> {
+  const lookupMap = await prefetchLookups(collectLookupIds(state), lookup, config.httpTimeoutMs);
+  return applyPrune(state, now, config, lookupMap);
+}
+
+function sanitizeNote(note: string | undefined): string | undefined {
+  if (!note?.trim()) {
+    return undefined;
+  }
+  const cleaned = sanitizeDisplayText(note, MAX_NOTE_LENGTH);
+  return cleaned || undefined;
 }
 
 function upsertWaiter(
@@ -284,21 +517,26 @@ function upsertWaiter(
   now: number,
   config: LeaseConfig,
   note?: string,
-): { entry: WaiterEntry; position: number } {
+): { entry: WaiterEntry; position: number } | null {
+  const cleanNote = sanitizeNote(note);
   const existing = state.waiters.find((w) => w.rootConversationId === identity.rootConversationId);
   if (existing) {
     existing.conversationId = identity.conversationId;
     existing.title = identity.title;
     existing.updatedAt = now;
     existing.expiresAt = now + config.waiterTtlSeconds;
-    if (note?.trim()) {
-      existing.note = note.trim();
+    if (cleanNote !== undefined) {
+      existing.note = cleanNote;
     }
-    state.waiters = sortAndDedupWaiters(state.waiters);
+    state.waiters = sortAndDedupWaiters(state.waiters).waiters;
     const idx = state.waiters.findIndex(
       (w) => w.rootConversationId === identity.rootConversationId,
     );
-    return { entry: existing, position: idx + 1 };
+    const updated = state.waiters[idx] ?? existing;
+    return { entry: updated, position: idx + 1 };
+  }
+  if (state.waiters.length >= MAX_WAITERS) {
+    return null;
   }
   const entry: WaiterEntry = {
     rootConversationId: identity.rootConversationId,
@@ -308,13 +546,13 @@ function upsertWaiter(
     updatedAt: now,
     expiresAt: now + config.waiterTtlSeconds,
   };
-  if (note?.trim()) {
-    entry.note = note.trim();
+  if (cleanNote !== undefined) {
+    entry.note = cleanNote;
   }
   state.waiters.push(entry);
-  state.waiters = sortAndDedupWaiters(state.waiters);
+  state.waiters = sortAndDedupWaiters(state.waiters).waiters;
   const idx = state.waiters.findIndex((w) => w.rootConversationId === identity.rootConversationId);
-  return { entry, position: idx + 1 };
+  return { entry: state.waiters[idx] ?? entry, position: idx + 1 };
 }
 
 function removeRootFromWaiters(state: LeaseState, rootId: string): boolean {
@@ -328,67 +566,91 @@ function formatPeersAhead(peers: WaiterEntry[]): string {
     return "none";
   }
   return peers
-    .map((peer, idx) => `#${idx + 1} '${peer.title}' (conversation://${peer.rootConversationId})`)
+    .map(
+      (peer, idx) =>
+        `#${idx + 1} '${sanitizeDisplayText(peer.title)}' (conversation://${peer.rootConversationId})`,
+    )
     .join(", ");
 }
 
 function formatLeaseDenial(
   lease: ActiveLease,
   leaseStateLabel: string,
-  position: number,
+  position: number | null,
   ahead: WaiterEntry[],
-  callerConvId: string,
   now: number,
   scriptPath: string,
 ): string {
   const ttlLeft = Math.max(1, Math.trunc(lease.expiresAt - now));
+  const holderTitle = sanitizeDisplayText(lease.holderTitle);
+  const quotedScript = shellQuotePath(scriptPath);
   const lastAhead = ahead[ahead.length - 1];
-  const coordination =
-    position === 1
-      ? `You are #1 in line. Call send_message to recipient '${lease.rootConversationId}' with your task and urgency to request a handoff ping, then end your turn without polling.`
-      : `You are #${position} in line (ahead: ${formatPeersAhead(ahead)}). Call send_message to '${lastAhead?.rootConversationId ?? lease.rootConversationId}' to chain a handoff ping (only message the holder and peers ahead when urgent to negotiate priority).`;
+  let coordination: string;
+  if (position === null) {
+    coordination = `Waiter queue is full (${MAX_WAITERS} peers). Call send_message to '${lease.rootConversationId}' to request a handoff ping once Chrome frees up.`;
+  } else if (position === 1) {
+    coordination = `You are #1 in line. Call send_message to recipient '${lease.rootConversationId}' with your task and urgency to request a handoff ping, then end your turn without polling.`;
+  } else {
+    coordination = `You are #${position} in line (ahead: ${formatPeersAhead(ahead)}). Call send_message to '${lastAhead?.rootConversationId ?? lease.rootConversationId}' to chain a handoff ping (only message the holder and peers ahead when urgent to negotiate priority).`;
+  }
 
   return (
-    `Shared Chrome browser session is currently leased by '${lease.holderTitle}' ` +
+    `Shared Chrome browser session is currently leased by '${holderTitle}' ` +
     `(conversation://${lease.rootConversationId}, state=${leaseStateLabel}, ttl=${ttlLeft}s). ` +
     `${coordination} ` +
-    `Helper CLI (see browser-lease skill): node "${scriptPath}" <status|yield|handoff ${callerConvId}|release>.`
+    `Helper CLI (see browser-lease skill): node ${quotedScript} <status|yield|enqueue>.`
   );
 }
 
 function formatReservationDenial(
   reservation: Reservation,
-  position: number,
+  position: number | null,
   ahead: WaiterEntry[],
-  callerConvId: string,
   now: number,
   scriptPath: string,
 ): string {
   const graceLeft = Math.max(1, Math.trunc(reservation.expiresAt - now));
+  const resTitle = sanitizeDisplayText(reservation.title);
+  const quotedScript = shellQuotePath(scriptPath);
   const otherAhead = ahead.filter((p) => p.rootConversationId !== reservation.rootConversationId);
   const aheadSummary =
     otherAhead.length > 0 ? ` (also ahead: ${formatPeersAhead(otherAhead)})` : "";
-  const coordination =
+  let coordination: string;
+  if (position === null) {
+    coordination = `Waiter queue is full (${MAX_WAITERS} peers). Call send_message to '${reservation.rootConversationId}' if you need to coordinate priority${aheadSummary}.`;
+  } else if (
     position === 1 ||
     (position === 2 && ahead[0]?.rootConversationId === reservation.rootConversationId)
-      ? `Call send_message to '${reservation.rootConversationId}' if you need to coordinate priority${aheadSummary}, then end your turn without polling.`
-      : `Call send_message to '${otherAhead[otherAhead.length - 1]?.rootConversationId ?? reservation.rootConversationId}' to chain a handoff ping${aheadSummary}.`;
+  ) {
+    coordination = `You are #${position} in line. Call send_message to '${reservation.rootConversationId}' if you need to coordinate priority${aheadSummary}, then end your turn without polling.`;
+  } else {
+    coordination = `You are #${position} in line. Call send_message to '${otherAhead[otherAhead.length - 1]?.rootConversationId ?? reservation.rootConversationId}' to chain a handoff ping${aheadSummary}.`;
+  }
 
   return (
-    `Shared Chrome browser session is reserved for '${reservation.title}' ` +
+    `Shared Chrome browser session is reserved for '${resTitle}' ` +
     `(conversation://${reservation.rootConversationId}, grace=${graceLeft}s) during handoff. ` +
-    `You are #${position} in line. ${coordination} ` +
-    `Helper CLI (see browser-lease skill): node "${scriptPath}" <status|yield|handoff ${callerConvId}|release>.`
+    `${coordination} ` +
+    `Helper CLI (see browser-lease skill): node ${quotedScript} <status|yield|enqueue>.`
   );
 }
 
 function formatSiblingDenial(lease: ActiveLease, scriptPath: string): string {
+  const quotedScript = shellQuotePath(scriptPath);
   return (
     `Another subagent (${lease.conversationId}) inside this same conversation ` +
     `(conversation://${lease.rootConversationId}) already holds the shared Chrome browser lease. ` +
     "Serialize browser subagents within a conversation instead of running them in parallel. " +
-    `Helper CLI (see browser-lease skill): node "${scriptPath}" status.`
+    `Helper CLI (see browser-lease skill): node ${quotedScript} status.`
   );
+}
+
+function matchOfflineRoot(state: LeaseState, convId: string): string | null {
+  if (state.lease?.conversationId === convId) {
+    return state.lease.rootConversationId;
+  }
+  const waiter = state.waiters.find((w) => w.conversationId === convId);
+  return waiter?.rootConversationId ?? null;
 }
 
 export async function handlePre(
@@ -407,54 +669,78 @@ export async function handlePre(
     return {};
   }
 
-  const identity = await resolveIdentity(convId, ctx.lookup, ctx.env);
-  const rootId = identity.rootConversationId;
+  const deadlineMs = ctx.monoNowMs() + ctx.config.waitMs;
+  let identity = await resolveIdentity(convId, ctx.lookup, ctx.env);
   const { lockPath, leasePath } = statePaths(ctx.env);
-  const deadlineMs = ctx.nowMs() + ctx.config.waitMs;
+  const lockOpts = {
+    timeoutMs: ctx.config.lockTimeoutMs,
+    corruptGraceMs: ctx.config.corruptLockGraceMs,
+    isPidAlive: ctx.isPidAlive,
+    nowMs: ctx.wallNowMs,
+    sleep: ctx.sleep,
+  };
 
   while (true) {
-    const canWaitMore = ctx.nowMs() < deadlineMs;
+    const snapshot = readState(leasePath);
+    const lookupMap = await prefetchLookups(
+      collectLookupIds(snapshot),
+      ctx.lookup,
+      Math.min(ctx.config.httpTimeoutMs, 1500),
+    );
+
     const outcome = await withFileLock(
       lockPath,
       async (): Promise<{ done: true; decision: LeaseDecision } | { done: false }> => {
         const now = ctx.now();
         const rawState = readState(leasePath);
-        const { state, changed, leaseStateLabel } = await pruneState(
+        const { state, changed, leaseStateLabel } = applyPrune(
           rawState,
           now,
           ctx.config,
-          ctx.lookup,
+          lookupMap,
+          { snapshotLease: snapshot.lease },
         );
+
+        const effectiveRootId =
+          identity.lookupStatus === "unreachable"
+            ? (matchOfflineRoot(state, convId) ?? identity.rootConversationId)
+            : identity.rootConversationId;
+        const effectiveIdentity: ResolvedIdentity =
+          effectiveRootId === identity.rootConversationId
+            ? identity
+            : { ...identity, rootConversationId: effectiveRootId };
 
         const lease = state.lease;
         if (lease) {
           const isOwnLease = lease.conversationId === convId;
           const isParentToChild =
-            lease.rootConversationId === rootId &&
-            (identity.parentConversationId === lease.conversationId ||
-              rootId === lease.conversationId);
+            lease.rootConversationId === effectiveRootId &&
+            (effectiveIdentity.parentConversationId === lease.conversationId ||
+              effectiveRootId === lease.conversationId);
 
           if (isOwnLease || isParentToChild) {
             state.lease = {
               conversationId: convId,
-              rootConversationId: rootId,
-              parentConversationId: identity.parentConversationId,
-              holderTitle: identity.title,
+              rootConversationId: effectiveRootId,
+              parentConversationId: effectiveIdentity.parentConversationId,
+              holderTitle: effectiveIdentity.title,
               lastTool: toolName,
               acquiredAt: lease.acquiredAt,
               renewedAt: now,
               expiresAt: now + ctx.config.ttlSeconds,
             };
-            removeRootFromWaiters(state, rootId);
-            if (state.reservation?.rootConversationId === rootId) {
+            removeRootFromWaiters(state, effectiveRootId);
+            if (state.reservation?.rootConversationId === effectiveRootId) {
               state.reservation = null;
             }
             writeState(leasePath, state);
             return { done: true, decision: { decision: "allow" } };
           }
 
+          const canWaitMore = ctx.monoNowMs() < deadlineMs;
+
           // Same-root sibling collision: never enqueue root behind itself.
-          if (lease.rootConversationId === rootId) {
+          if (lease.rootConversationId === effectiveRootId) {
             if (canWaitMore) {
               if (changed) {
                 writeState(leasePath, state);
@@ -480,8 +766,9 @@ export async function handlePre(
             return { done: false };
           }
 
-          const { position } = upsertWaiter(state, identity, now, ctx.config);
-          const ahead = state.waiters.slice(0, position - 1);
+          const enqueued = upsertWaiter(state, effectiveIdentity, now, ctx.config);
+          const position = enqueued ? enqueued.position : null;
+          const ahead = position !== null ? state.waiters.slice(0, position - 1) : state.waiters;
           writeState(leasePath, state);
           return {
             done: true,
@@ -492,7 +779,6 @@ export async function handlePre(
                 leaseStateLabel,
                 position,
                 ahead,
-                convId,
                 now,
                 ctx.scriptPath,
               ),
@@ -502,25 +788,26 @@ export async function handlePre(
 
         // Lease is free. Honor active handoff reservation if held by another root.
         const reservation = state.reservation;
-        if (!reservation || reservation.rootConversationId === rootId) {
+        if (!reservation || reservation.rootConversationId === effectiveRootId) {
           state.lease = {
             conversationId: convId,
-            rootConversationId: rootId,
-            parentConversationId: identity.parentConversationId,
-            holderTitle: identity.title,
+            rootConversationId: effectiveRootId,
+            parentConversationId: effectiveIdentity.parentConversationId,
+            holderTitle: effectiveIdentity.title,
             lastTool: toolName,
             acquiredAt: now,
             renewedAt: now,
             expiresAt: now + ctx.config.ttlSeconds,
           };
-          if (reservation?.rootConversationId === rootId) {
+          if (reservation?.rootConversationId === effectiveRootId) {
             state.reservation = null;
           }
-          removeRootFromWaiters(state, rootId);
+          removeRootFromWaiters(state, effectiveRootId);
           writeState(leasePath, state);
           return { done: true, decision: { decision: "allow" } };
         }
 
+        const canWaitMore = ctx.monoNowMs() < deadlineMs;
         if (canWaitMore) {
           if (changed) {
             writeState(leasePath, state);
@@ -528,41 +815,32 @@ export async function handlePre(
           return { done: false };
         }
 
-        const { position } = upsertWaiter(state, identity, now, ctx.config);
-        const ahead = state.waiters.slice(0, position - 1);
+        const enqueued = upsertWaiter(state, effectiveIdentity, now, ctx.config);
+        const position = enqueued ? enqueued.position : null;
+        const ahead = position !== null ? state.waiters.slice(0, position - 1) : state.waiters;
         writeState(leasePath, state);
         return {
           done: true,
           decision: {
             decision: "deny",
-            reason: formatReservationDenial(
-              reservation,
-              position,
-              ahead,
-              convId,
-              now,
-              ctx.scriptPath,
-            ),
+            reason: formatReservationDenial(reservation, position, ahead, now, ctx.scriptPath),
           },
         };
       },
-      {
-        timeoutMs: ctx.config.lockTimeoutMs,
-        staleMs: ctx.config.lockStaleMs,
-        isPidAlive: ctx.isPidAlive,
-        sleep: ctx.sleep,
-      },
+      lockOpts,
     );
 
     if (outcome.done) {
       return outcome.decision;
     }
 
-    const remainingMs = deadlineMs - ctx.nowMs();
-    if (remainingMs <= 0) {
-      continue;
+    const remainingMs = deadlineMs - ctx.monoNowMs();
+    if (remainingMs > 0) {
+      await ctx.sleep(Math.min(ctx.config.pollIntervalMs, remainingMs));
+      if (identity.lookupStatus === "unreachable") {
+        identity = await resolveIdentity(convId, ctx.lookup, ctx.env);
+      }
     }
-    await ctx.sleep(Math.min(ctx.config.pollIntervalMs, remainingMs));
   }
 }
 
@@ -580,13 +858,21 @@ export async function handleStop(
   }
 
   const { lockPath, leasePath } = statePaths(ctx.env);
+  const snapshot = readState(leasePath);
+  const lookupMap = await prefetchLookups(
+    collectLookupIds(snapshot),
+    ctx.lookup,
+    Math.min(ctx.config.httpTimeoutMs, 1500),
+  );
 
   await withFileLock(
     lockPath,
     async () => {
       const now = ctx.now();
       const rawState = readState(leasePath);
-      const { state, changed } = await pruneState(rawState, now, ctx.config, ctx.lookup);
+      const { state, changed } = applyPrune(rawState, now, ctx.config, lookupMap, {
+        snapshotLease: snapshot.lease,
+      });
       let dirty = changed;
 
       if (state.lease) {
@@ -609,8 +895,9 @@ export async function handleStop(
     },
     {
       timeoutMs: ctx.config.lockTimeoutMs,
-      staleMs: ctx.config.lockStaleMs,
+      corruptGraceMs: ctx.config.corruptLockGraceMs,
       isPidAlive: ctx.isPidAlive,
+      nowMs: ctx.wallNowMs,
       sleep: ctx.sleep,
     },
   );
@@ -620,12 +907,21 @@ export async function handleStop(
 export async function handleStatus(deps: LeaseDeps = {}): Promise<StatusResult> {
   const ctx = makeDepsContext(deps);
   const { lockPath, leasePath } = statePaths(ctx.env);
+  const snapshot = readState(leasePath);
+  const lookupMap = await prefetchLookups(
+    collectLookupIds(snapshot),
+    ctx.lookup,
+    Math.min(ctx.config.httpTimeoutMs, 1500),
+  );
+
   return withFileLock(
     lockPath,
     async () => {
       const now = ctx.now();
       const rawState = readState(leasePath);
-      const { state, changed } = await pruneState(rawState, now, ctx.config, ctx.lookup);
+      const { state, changed } = applyPrune(rawState, now, ctx.config, lookupMap, {
+        snapshotLease: snapshot.lease,
+      });
       if (changed) {
         writeState(leasePath, state);
       }
@@ -639,8 +935,9 @@ export async function handleStatus(deps: LeaseDeps = {}): Promise<StatusResult> 
     },
     {
       timeoutMs: ctx.config.lockTimeoutMs,
-      staleMs: ctx.config.lockStaleMs,
+      corruptGraceMs: ctx.config.corruptLockGraceMs,
       isPidAlive: ctx.isPidAlive,
+      nowMs: ctx.wallNowMs,
       sleep: ctx.sleep,
     },
   );
@@ -661,44 +958,100 @@ export async function handleHandoff(
     throw new Error("Unable to determine caller conversation ID; pass --from or --force");
   }
 
-  const graceSeconds =
-    options.graceSeconds !== undefined
-      ? Math.min(300, Math.max(5, Math.trunc(options.graceSeconds)))
-      : ctx.config.graceSeconds;
+  let graceSeconds = ctx.config.graceSeconds;
+  if (options.graceSeconds !== undefined) {
+    if (
+      !Number.isInteger(options.graceSeconds) ||
+      options.graceSeconds < 5 ||
+      options.graceSeconds > 300
+    ) {
+      throw new Error(
+        `Invalid graceSeconds: expected integer in [5, 300], got ${options.graceSeconds}`,
+      );
+    }
+    graceSeconds = options.graceSeconds;
+  }
 
-  const callerIdentity = callerConvId
-    ? await resolveIdentity(callerConvId, ctx.lookup, ctx.env)
-    : null;
-  const targetIdentity = await resolveIdentity(trimmedTarget, ctx.lookup, ctx.env);
   const { lockPath, leasePath } = statePaths(ctx.env);
+  const snapshot = readState(leasePath);
+  const [callerIdentity, targetIdentity, lookupMap] = await Promise.all([
+    callerConvId ? resolveIdentity(callerConvId, ctx.lookup, ctx.env) : Promise.resolve(null),
+    resolveIdentity(trimmedTarget, ctx.lookup, ctx.env),
+    prefetchLookups(
+      collectLookupIds(snapshot),
+      ctx.lookup,
+      Math.min(ctx.config.httpTimeoutMs, 1500),
+    ),
+  ]);
+
+  if (targetIdentity.lookupStatus === "not_found" || targetIdentity.archived) {
+    throw new Error(
+      `Cannot hand off Chrome to missing or archived conversation '${trimmedTarget}'`,
+    );
+  }
 
   return withFileLock(
     lockPath,
     async () => {
       const now = ctx.now();
       const rawState = readState(leasePath);
-      const { state } = await pruneState(rawState, now, ctx.config, ctx.lookup);
+      const { state } = applyPrune(rawState, now, ctx.config, lookupMap, {
+        snapshotLease: snapshot.lease,
+      });
 
-      if (state.lease && !options.force) {
-        const callerRoot = callerIdentity?.rootConversationId ?? "";
-        const ownsLease =
-          state.lease.conversationId === callerConvId ||
-          state.lease.rootConversationId === callerRoot;
-        if (!ownsLease) {
+      const callerRoot =
+        callerIdentity && callerIdentity.lookupStatus === "unreachable"
+          ? (matchOfflineRoot(state, callerConvId) ?? callerIdentity.rootConversationId)
+          : (callerIdentity?.rootConversationId ?? "");
+
+      if (!options.force) {
+        if (state.lease) {
+          const ownsLease =
+            state.lease.conversationId === callerConvId ||
+            state.lease.rootConversationId === callerRoot;
+          if (!ownsLease) {
+            throw new Error(
+              `Cannot hand off Chrome: lease is held by '${sanitizeDisplayText(state.lease.holderTitle)}' ` +
+                `(conversation://${state.lease.rootConversationId}). Pass --force to override.`,
+            );
+          }
+        } else if (state.reservation) {
+          if (state.reservation.rootConversationId !== callerRoot) {
+            throw new Error(
+              `Cannot hand off Chrome: reservation is held by '${sanitizeDisplayText(state.reservation.title)}' ` +
+                `(conversation://${state.reservation.rootConversationId}). Pass --force to override.`,
+            );
+          }
+        } else if (
+          state.waiters.length > 0 &&
+          state.waiters[0]?.rootConversationId !== callerRoot
+        ) {
           throw new Error(
-            `Cannot hand off Chrome: lease is held by '${state.lease.holderTitle}' ` +
-              `(conversation://${state.lease.rootConversationId}). Pass --force to override.`,
+            `Cannot hand off Chrome: '${sanitizeDisplayText(state.waiters[0]?.title ?? "")}' ` +
+              `(conversation://${state.waiters[0]?.rootConversationId ?? ""}) is ahead in queue. Pass --force to override.`,
           );
         }
       }
 
-      const grantedByRootId =
-        state.lease?.rootConversationId || callerIdentity?.rootConversationId || "";
+      let targetRootId = targetIdentity.rootConversationId;
+      let targetTitle = targetIdentity.title;
+      if (targetIdentity.lookupStatus === "unreachable") {
+        const knownWaiter = state.waiters.find((w) => w.conversationId === trimmedTarget);
+        if (knownWaiter) {
+          targetRootId = knownWaiter.rootConversationId;
+          targetTitle = knownWaiter.title;
+        } else if (state.lease?.conversationId === trimmedTarget) {
+          targetRootId = state.lease.rootConversationId;
+          targetTitle = state.lease.holderTitle;
+        }
+      }
+
+      const grantedByRootId = state.lease?.rootConversationId || callerRoot || "";
       state.lease = null;
 
       const reservation: Reservation = {
-        rootConversationId: targetIdentity.rootConversationId,
-        title: targetIdentity.title,
+        rootConversationId: targetRootId,
+        title: targetTitle,
         grantedByRootId,
         grantedAt: now,
         expiresAt: now + graceSeconds,
@@ -706,18 +1059,14 @@ export async function handleHandoff(
       state.reservation = reservation;
 
       // Place target strictly at the front of the waiter queue so FIFO order reflects handoff.
-      const others = state.waiters.filter(
-        (w) => w.rootConversationId !== targetIdentity.rootConversationId,
-      );
-      const existingTarget = state.waiters.find(
-        (w) => w.rootConversationId === targetIdentity.rootConversationId,
-      );
+      const others = state.waiters.filter((w) => w.rootConversationId !== targetRootId);
+      const existingTarget = state.waiters.find((w) => w.rootConversationId === targetRootId);
       const frontTimestamp =
         others.length > 0 ? Math.min(now, (others[0]?.enqueuedAt ?? now) - 0.001) : now;
       const frontEntry: WaiterEntry = {
-        rootConversationId: targetIdentity.rootConversationId,
+        rootConversationId: targetRootId,
         conversationId: targetIdentity.conversationId,
-        title: targetIdentity.title,
+        title: targetTitle,
         enqueuedAt: frontTimestamp,
         updatedAt: now,
         expiresAt: Math.max(now + graceSeconds, now + ctx.config.waiterTtlSeconds),
@@ -725,7 +1074,7 @@ export async function handleHandoff(
       if (existingTarget?.note !== undefined) {
         frontEntry.note = existingTarget.note;
       }
-      state.waiters = [frontEntry, ...others];
+      state.waiters = [frontEntry, ...others.slice(0, MAX_WAITERS - 1)];
 
       writeState(leasePath, state);
       return {
@@ -733,14 +1082,15 @@ export async function handleHandoff(
         statePath: leasePath,
         reservedFor: reservation,
         expiresInSeconds: graceSeconds,
-        notifyRecipient: targetIdentity.rootConversationId,
+        notifyRecipient: targetRootId,
         waiters: state.waiters,
       };
     },
     {
       timeoutMs: ctx.config.lockTimeoutMs,
-      staleMs: ctx.config.lockStaleMs,
+      corruptGraceMs: ctx.config.corruptLockGraceMs,
       isPidAlive: ctx.isPidAlive,
+      nowMs: ctx.wallNowMs,
       sleep: ctx.sleep,
     },
   );
@@ -755,24 +1105,41 @@ export async function handleYield(
   if (!convId) {
     throw new Error("Unable to determine conversation ID; pass --conversation-id");
   }
-  const identity = await resolveIdentity(convId, ctx.lookup, ctx.env);
-  const rootId = identity.rootConversationId;
   const { lockPath, leasePath } = statePaths(ctx.env);
+  const snapshot = readState(leasePath);
+  const [identity, lookupMap] = await Promise.all([
+    resolveIdentity(convId, ctx.lookup, ctx.env),
+    prefetchLookups(
+      collectLookupIds(snapshot),
+      ctx.lookup,
+      Math.min(ctx.config.httpTimeoutMs, 1500),
+    ),
+  ]);
 
   return withFileLock(
     lockPath,
     async () => {
       const now = ctx.now();
       const rawState = readState(leasePath);
-      const { state } = await pruneState(rawState, now, ctx.config, ctx.lookup);
+      const { state, changed } = applyPrune(rawState, now, ctx.config, lookupMap, {
+        snapshotLease: snapshot.lease,
+      });
+      const rootId =
+        identity.lookupStatus === "unreachable"
+          ? (matchOfflineRoot(state, convId) ?? identity.rootConversationId)
+          : identity.rootConversationId;
 
       const removedWaiter = removeRootFromWaiters(state, rootId);
       let clearedReservation = false;
+      let promotedReservation: Reservation | null = null;
       if (state.reservation?.rootConversationId === rootId) {
         state.reservation = null;
         clearedReservation = true;
+        if (state.lease === null && state.waiters.length > 0) {
+          promotedReservation = promoteNextWaiter(state, rootId, now, ctx.config.graceSeconds);
+        }
       }
-      if (removedWaiter || clearedReservation || rawState.waiters.length !== state.waiters.length) {
+      if (changed || removedWaiter || clearedReservation) {
         writeState(leasePath, state);
       }
       return {
@@ -781,13 +1148,16 @@ export async function handleYield(
         rootConversationId: rootId,
         removedWaiter,
         clearedReservation,
+        promotedReservation,
+        nextWaiter: state.waiters[0] ?? null,
         waiters: state.waiters,
       };
     },
     {
       timeoutMs: ctx.config.lockTimeoutMs,
-      staleMs: ctx.config.lockStaleMs,
+      corruptGraceMs: ctx.config.corruptLockGraceMs,
       isPidAlive: ctx.isPidAlive,
+      nowMs: ctx.wallNowMs,
       sleep: ctx.sleep,
     },
   );
@@ -802,15 +1172,25 @@ export async function handleRelease(
   if (!convId && !options.force) {
     throw new Error("Unable to determine conversation ID; pass --conversation-id or --force");
   }
-  const identity = convId ? await resolveIdentity(convId, ctx.lookup, ctx.env) : null;
   const { lockPath, leasePath } = statePaths(ctx.env);
+  const snapshot = readState(leasePath);
+  const [identity, lookupMap] = await Promise.all([
+    convId ? resolveIdentity(convId, ctx.lookup, ctx.env) : Promise.resolve(null),
+    prefetchLookups(
+      collectLookupIds(snapshot),
+      ctx.lookup,
+      Math.min(ctx.config.httpTimeoutMs, 1500),
+    ),
+  ]);
 
   return withFileLock(
     lockPath,
     async () => {
       const now = ctx.now();
       const rawState = readState(leasePath);
-      const { state, changed } = await pruneState(rawState, now, ctx.config, ctx.lookup);
+      const { state, changed } = applyPrune(rawState, now, ctx.config, lookupMap, {
+        snapshotLease: snapshot.lease,
+      });
 
       if (!state.lease) {
         if (changed) {
@@ -827,13 +1207,17 @@ export async function handleRelease(
         };
       }
 
+      const callerRoot =
+        identity && identity.lookupStatus === "unreachable"
+          ? (matchOfflineRoot(state, convId) ?? identity.rootConversationId)
+          : (identity?.rootConversationId ?? "");
       const ownsLease =
         options.force ||
         state.lease.conversationId === convId ||
-        state.lease.rootConversationId === (identity?.rootConversationId ?? "");
+        state.lease.rootConversationId === callerRoot;
       if (!ownsLease) {
         throw new Error(
-          `Cannot release Chrome: lease is held by '${state.lease.holderTitle}' ` +
+          `Cannot release Chrome: lease is held by '${sanitizeDisplayText(state.lease.holderTitle)}' ` +
             `(conversation://${state.lease.rootConversationId}). Pass --force to override.`,
         );
       }
@@ -858,8 +1242,9 @@ export async function handleRelease(
     },
     {
       timeoutMs: ctx.config.lockTimeoutMs,
-      staleMs: ctx.config.lockStaleMs,
+      corruptGraceMs: ctx.config.corruptLockGraceMs,
       isPidAlive: ctx.isPidAlive,
+      nowMs: ctx.wallNowMs,
       sleep: ctx.sleep,
     },
   );
@@ -874,23 +1259,54 @@ export async function handleEnqueue(
   if (!convId) {
     throw new Error("Unable to determine conversation ID; pass --conversation-id");
   }
-  const identity = await resolveIdentity(convId, ctx.lookup, ctx.env);
   const { lockPath, leasePath } = statePaths(ctx.env);
+  const snapshot = readState(leasePath);
+  const [identity, lookupMap] = await Promise.all([
+    resolveIdentity(convId, ctx.lookup, ctx.env),
+    prefetchLookups(
+      collectLookupIds(snapshot),
+      ctx.lookup,
+      Math.min(ctx.config.httpTimeoutMs, 1500),
+    ),
+  ]);
+
+  if (identity.lookupStatus === "not_found" || identity.archived) {
+    throw new Error(`Cannot enqueue missing or archived conversation '${convId}'`);
+  }
 
   return withFileLock(
     lockPath,
     async () => {
       const now = ctx.now();
       const rawState = readState(leasePath);
-      const { state } = await pruneState(rawState, now, ctx.config, ctx.lookup);
+      const { state } = applyPrune(rawState, now, ctx.config, lookupMap, {
+        snapshotLease: snapshot.lease,
+      });
+      const effectiveRootId =
+        identity.lookupStatus === "unreachable"
+          ? (matchOfflineRoot(state, convId) ?? identity.rootConversationId)
+          : identity.rootConversationId;
+      const effectiveIdentity: ResolvedIdentity =
+        effectiveRootId === identity.rootConversationId
+          ? identity
+          : { ...identity, rootConversationId: effectiveRootId };
 
-      const { entry, position } = upsertWaiter(state, identity, now, ctx.config, options.note);
+      if (state.lease?.rootConversationId === effectiveRootId) {
+        throw new Error(
+          `Cannot enqueue conversation '${effectiveRootId}': it already holds the active Chrome lease.`,
+        );
+      }
+
+      const upserted = upsertWaiter(state, effectiveIdentity, now, ctx.config, options.note);
+      if (!upserted) {
+        throw new Error(`Cannot enqueue: waiter queue is full (max ${MAX_WAITERS})`);
+      }
       writeState(leasePath, state);
       return {
         ok: true,
         statePath: leasePath,
-        position,
-        entry,
+        position: upserted.position,
+        entry: upserted.entry,
         lease: state.lease,
         reservation: state.reservation,
         waiters: state.waiters,
@@ -898,8 +1314,9 @@ export async function handleEnqueue(
     },
     {
       timeoutMs: ctx.config.lockTimeoutMs,
-      staleMs: ctx.config.lockStaleMs,
+      corruptGraceMs: ctx.config.corruptLockGraceMs,
       isPidAlive: ctx.isPidAlive,
+      nowMs: ctx.wallNowMs,
       sleep: ctx.sleep,
     },
   );

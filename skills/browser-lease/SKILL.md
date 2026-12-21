@@ -23,7 +23,7 @@ denial reason whenever available. When invoking the helper manually without a
 denial message, resolve it relative to this `SKILL.md` file:
 
 ```bash
-node "<directory-containing-this-SKILL.md>/../../hooks/browser-lease.mjs" <command>
+node '<directory-containing-this-SKILL.md>/../../hooks/browser-lease.mjs' <command>
 ```
 
 For example, when installed globally under `~/.gemini/config/plugins/browser-lease/`:
@@ -38,7 +38,7 @@ node "$HOME/.gemini/config/plugins/browser-lease/hooks/browser-lease.mjs" status
 | :--- | :--- |
 | `status` | Prune stale state and print the active lease, reservation, and waiter queue as JSON. |
 | `handoff <targetConversationId> [--grace <sec>] [--from <id>] [--force]` | Release the active lease (if held by you, or with `--force`), reserve Chrome for `<targetConversationId>`'s root conversation, and return `notifyRecipient` for `send_message`. |
-| `yield [--conversation-id <id>]` | Remove your root conversation from the waiter queue and clear any reservation held for you. |
+| `yield [--conversation-id <id>]` | Remove your root conversation from the waiter queue, clear any reservation held for you, and return `promotedReservation` and `nextWaiter` if another peer is promoted. |
 | `release [--force] [--conversation-id <id>]` | Release your active lease early, promote `waiters[0]` (if any) into a reservation, and return `nextWaiter`. |
 | `enqueue [--note <text>] [--conversation-id <id>]` | Add or update your root conversation in the waiter queue with an optional priority or task note. |
 
