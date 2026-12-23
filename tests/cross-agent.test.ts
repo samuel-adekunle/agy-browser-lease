@@ -760,7 +760,9 @@ describe("cross-agent messaging guardrails", () => {
       expect(args).toContain("--print-timeout");
       expect(args).toContain("60s");
       expect(args).not.toContain("--server");
-      expect(args.join(" ")).toContain("[browser-lease from=opencode:ses_b kind=request] smoke wake");
+      expect(args.join(" ")).toContain(
+        "[browser-lease from=opencode:ses_b kind=request] smoke wake",
+      );
     } finally {
       process.env.PATH = originalPath;
       rmSync(binDir, { recursive: true, force: true });
