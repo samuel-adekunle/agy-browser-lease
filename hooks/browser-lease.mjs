@@ -2213,12 +2213,11 @@ async function defaultDeliverMessage(request, ctx) {
     return { delivered: false, transport: "opencode", detail: posted.detail ?? spawned2.detail };
   }
   const spawned = spawnDetached("agy", [
-    "--server",
     "--conversation",
     request.target.sessionId,
     "--disable-slash-commands",
     "--print-timeout",
-    "60",
+    "60s",
     "-p",
     request.text
   ]);

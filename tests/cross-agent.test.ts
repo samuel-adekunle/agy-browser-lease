@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
@@ -729,6 +729,42 @@ describe("cross-agent messaging guardrails", () => {
     expect(deliveries[0]?.kind).toBe("handoff");
     expect(deliveries[0]?.fromPeerKey).toBe("agy:root-a");
     expect(deliveries[0]?.text).toContain("[browser-lease from=agy:root-a kind=handoff]");
+  });
+
+  test("default agy delivery spawns valid print-mode flags without --server", async () => {
+    const deliveries: MessageDeliveryRequest[] = [];
+    await setupContention(deliveries);
+    const binDir = mkdtempSync(path.join(os.tmpdir(), "browser-lease-agy-bin-"));
+    const logPath = path.join(binDir, "args.log");
+    const fakeAgy = path.join(binDir, "agy");
+    writeFileSync(fakeAgy, `#!/bin/sh\nprintf '%s\\n' "$@" > "${logPath}"\n`, "utf8");
+    chmodSync(fakeAgy, 0o755);
+    const originalPath = process.env.PATH ?? "";
+    process.env.PATH = `${binDir}:${originalPath}`;
+    try {
+      const depsNoDeliver = makeDeps(deliveries);
+      delete depsNoDeliver.deliverMessage;
+      const sent = await handleMessage(
+        { target: "agy:root-a", from: "opencode:ses_b", text: "smoke wake", kind: "request" },
+        depsNoDeliver,
+      );
+      expect(sent.delivered).toBe(true);
+      expect(sent.transport).toBe("agy-cli-detached");
+      for (let i = 0; i < 100 && !existsSync(logPath); i++) {
+        await Bun.sleep(10);
+      }
+      const args = readFileSync(logPath, "utf8").trim().split("\n");
+      expect(args).toContain("--conversation");
+      expect(args).toContain("root-a");
+      expect(args).toContain("--disable-slash-commands");
+      expect(args).toContain("--print-timeout");
+      expect(args).toContain("60s");
+      expect(args).not.toContain("--server");
+      expect(args.join(" ")).toContain("[browser-lease from=opencode:ses_b kind=request] smoke wake");
+    } finally {
+      process.env.PATH = originalPath;
+      rmSync(binDir, { recursive: true, force: true });
+    }
   });
 
   test("default opencode delivery posts prompt to loopback API", async () => {
