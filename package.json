@@ -14,13 +14,6 @@
   "bin": {
     "browser-lease": "./hooks/browser-lease.mjs"
   },
-  "scripts": {
-    "build": "bun build src/cli.ts --outfile hooks/browser-lease.mjs --target=node --format=esm && chmod +x hooks/browser-lease.mjs",
-    "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json --noEmit",
-    "lint": "biome check src tests",
-    "test": "bun test",
-    "check": "bun run build && bun run typecheck && bun run lint && bun test"
-  },
   "devDependencies": {
     "@biomejs/biome": "^2.4.0",
     "@types/bun": "^1.5.0",

@@ -126,12 +126,14 @@ node ~/.gemini/config/plugins/browser-lease/hooks/browser-lease.mjs message <age
 
 ```bash
 bun install
-bun run check
+make check
 agy plugin validate . --strict --json
 ```
 
-`bun run check` rebuilds `hooks/browser-lease.mjs`, runs strict TypeScript
-checks, Biome lint/format, and the Bun unit/integration/plugin tests.
+`make check` rebuilds `hooks/browser-lease.mjs`, runs strict TypeScript checks,
+Biome lint/format, and the Bun unit/integration/plugin tests. Repository
+scripts live in the `Makefile` so `package.json` stays free of npm lifecycle
+scripts during OpenCode Git installs.
 
 ## Limitations
 
