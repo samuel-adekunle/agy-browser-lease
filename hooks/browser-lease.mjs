@@ -866,7 +866,7 @@ function normalizeSessionInfo(raw, fallbackId, active) {
   const info = {
     id: asString(rec.id) || fallbackId,
     title: asString(rec.title) || undefined,
-    runState: active ? "running" : "idle",
+    runState: active === true ? "running" : active === false ? "idle" : "",
     archived
   };
   const parentID = asString(rec.parentID);
@@ -945,7 +945,7 @@ function createOpenCodeSessionLookup(options = {}) {
       }
       return {
         status: "ok",
-        info: normalizeSessionInfo(data, sessionId, activeMap?.get(sessionId) === true)
+        info: normalizeSessionInfo(data, sessionId, activeMap ? activeMap.get(sessionId) === true : undefined)
       };
     } catch {
       return { status: "unreachable" };
@@ -1001,7 +1001,11 @@ async function resolveOpenCodeIdentity(sessionId, lookup, env = process.env) {
       }
       const parent = parentRes.info;
       rootSessionId = parent.id || cursor;
-      runState = parent.runState || runState;
+      if (parent.runState === "running" || runState === "running") {
+        runState = "running";
+      } else {
+        runState = parent.runState || runState;
+      }
       title = parent.title || title;
       archived = archived || parent.archived === true;
       if (!locationDir && parent.locationDir) {
