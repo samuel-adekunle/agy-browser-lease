@@ -1,18 +1,27 @@
+export type AgentKind = "agy" | "opencode";
+
 export interface ActiveLease {
-  conversationId: string;
-  rootConversationId: string;
-  parentConversationId: string;
+  agent: AgentKind;
+  sessionId: string;
+  rootSessionId: string;
+  parentSessionId: string;
+  peerKey: string;
   holderTitle: string;
   lastTool: string;
+  locationDir?: string;
+  pid?: number;
   acquiredAt: number;
   renewedAt: number;
   expiresAt: number;
 }
 
 export interface WaiterEntry {
-  rootConversationId: string;
-  conversationId: string;
+  agent: AgentKind;
+  sessionId: string;
+  rootSessionId: string;
+  peerKey: string;
   title: string;
+  locationDir?: string;
   enqueuedAt: number;
   updatedAt: number;
   expiresAt: number;
@@ -20,18 +29,31 @@ export interface WaiterEntry {
 }
 
 export interface Reservation {
-  rootConversationId: string;
+  agent: AgentKind;
+  rootSessionId: string;
+  peerKey: string;
   title: string;
-  grantedByRootId: string;
+  locationDir?: string;
+  grantedByPeerKey: string;
   grantedAt: number;
   expiresAt: number;
 }
 
+export type MessageKind = "request" | "handoff" | "reply" | "notify";
+
+export interface MessageLedgerEntry {
+  fromPeerKey: string;
+  toPeerKey: string;
+  kind: MessageKind;
+  sentAt: number;
+}
+
 export interface LeaseState {
-  version: 2;
+  version: 3;
   lease: ActiveLease | null;
   reservation: Reservation | null;
   waiters: WaiterEntry[];
+  messageLog: MessageLedgerEntry[];
 }
 
 export interface ConversationInfo {
@@ -62,9 +84,40 @@ export interface ResolvedIdentity {
   lookupStatus: "ok" | "not_found" | "unreachable";
 }
 
+export interface OpenCodeSessionInfo {
+  id: string;
+  parentID?: string;
+  title?: string;
+  locationDir?: string;
+  archived?: boolean;
+  runState?: string;
+}
+
+export type OpenCodeSessionLookup =
+  { status: "ok"; info: OpenCodeSessionInfo } | { status: "not_found" } | { status: "unreachable" };
+
+export interface ResolvedPeerIdentity {
+  agent: AgentKind;
+  sessionId: string;
+  rootSessionId: string;
+  parentSessionId: string;
+  peerKey: string;
+  title: string;
+  runState: string;
+  archived: boolean;
+  lookupStatus: "ok" | "not_found" | "unreachable";
+  locationDir?: string;
+}
+
 export interface DaemonEndpoint {
   baseUrl: string;
   token: string;
+}
+
+export interface ServiceEndpoint {
+  baseUrl: string;
+  username: string;
+  password: string;
 }
 
 export interface LeaseConfig {
@@ -72,6 +125,7 @@ export interface LeaseConfig {
   waitMs: number;
   graceSeconds: number;
   waiterTtlSeconds: number;
+  messageCooldownSeconds: number;
   pollIntervalMs: number;
   lockTimeoutMs: number;
   corruptLockGraceMs: number;
@@ -92,16 +146,40 @@ export interface LeaseDecision {
   reason?: string;
 }
 
+export interface MessageDeliveryRequest {
+  fromPeerKey: string;
+  target: {
+    agent: AgentKind;
+    sessionId: string;
+    peerKey: string;
+    title: string;
+    locationDir?: string;
+  };
+  kind: MessageKind;
+  text: string;
+  rawText: string;
+}
+
+export interface MessageDeliveryResult {
+  delivered: boolean;
+  transport: string;
+  detail?: string;
+}
+
 export interface LeaseDeps {
   env?: NodeJS.ProcessEnv;
   now?: () => number;
   nowMs?: () => number;
   sleep?: (ms: number) => Promise<void>;
   daemonInfoPath?: string;
+  opencodeServiceInfoPath?: string;
   scriptPath?: string;
   config?: Partial<LeaseConfig>;
   lookupConversation?: (convId: string) => Promise<ConversationLookup>;
+  lookupOpenCodeSession?: (sessionId: string) => Promise<OpenCodeSessionLookup>;
   isPidAlive?: (pid: number) => boolean;
+  deliverMessage?: (request: MessageDeliveryRequest) => Promise<MessageDeliveryResult>;
+  fetchFn?: typeof fetch;
 }
 
 export interface StatusResult {
@@ -110,21 +188,23 @@ export interface StatusResult {
   lease: ActiveLease | null;
   reservation: Reservation | null;
   waiters: WaiterEntry[];
+  messageLog: MessageLedgerEntry[];
 }
 
 export interface HandoffResult {
   ok: true;
   statePath: string;
   reservedFor: Reservation;
-  expiresInSeconds: number;
   notifyRecipient: string;
+  expiresInSeconds: number;
   waiters: WaiterEntry[];
 }
 
 export interface YieldResult {
   ok: true;
   statePath: string;
-  rootConversationId: string;
+  peerKey: string;
+  rootSessionId: string;
   removedWaiter: boolean;
   clearedReservation: boolean;
   promotedReservation: Reservation | null;
@@ -149,5 +229,17 @@ export interface EnqueueResult {
   entry: WaiterEntry;
   lease: ActiveLease | null;
   reservation: Reservation | null;
+  waiters: WaiterEntry[];
+}
+
+export interface MessageResult {
+  ok: true;
+  statePath: string;
+  fromPeerKey: string;
+  toPeerKey: string;
+  kind: MessageKind;
+  delivered: boolean;
+  transport: string;
+  detail?: string;
   waiters: WaiterEntry[];
 }

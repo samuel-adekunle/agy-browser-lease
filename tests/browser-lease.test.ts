@@ -157,7 +157,7 @@ describe("browser-lease core", () => {
     expect(afterRenew?.lastTool).toBe("mcp_chrome_devtools_take_snapshot");
 
     await handleStop({ conversationId: "root-a", fullyIdle: false }, baseDeps(convs));
-    expect(readState(leasePath).lease?.conversationId).toBe("root-a");
+    expect(readState(leasePath).lease?.sessionId).toBe("root-a");
 
     await handleStop({ conversationId: "root-a", fullyIdle: true }, baseDeps(convs));
     expect(readState(leasePath).lease).toBeNull();
@@ -195,7 +195,7 @@ describe("browser-lease core", () => {
     ).toEqual({ decision: "allow" });
 
     const { leasePath } = statePaths(env);
-    expect(readState(leasePath).lease?.conversationId).toBe("sub-a1");
+    expect(readState(leasePath).lease?.sessionId).toBe("sub-a1");
 
     const denied = await handlePre(
       { toolCall: { name: "mcp_chrome_devtools_click" }, conversationId: "sub-a2" },
@@ -244,7 +244,7 @@ describe("browser-lease core", () => {
 
     expect(sleepCalls).toBe(1);
     expect(waitResult).toEqual({ decision: "allow" });
-    expect(readState(statePaths(env).leasePath).lease?.rootConversationId).toBe("root-b");
+    expect(readState(statePaths(env).leasePath).lease?.rootSessionId).toBe("root-b");
   });
 
   test("denial hints sanitize titles, quote scriptPath safely, and drop self-handoff (V7/V14)", async () => {
@@ -267,11 +267,11 @@ describe("browser-lease core", () => {
     );
     expect(denyB.decision).toBe("deny");
     expect(denyB.reason).toContain("#1 in line");
-    expect(denyB.reason).toContain("recipient 'root-a'");
+    expect(denyB.reason).toContain("Message the holder 'agy:root-a'");
     expect(denyB.reason).not.toContain("handoff root-b");
     expect(denyB.reason).not.toContain("\n");
     expect(denyB.reason).not.toContain("\x00");
-    expect(denyB.reason).toContain("<status|yield|enqueue>");
+    expect(denyB.reason).toContain("<status|yield|enqueue|message>");
     expect(denyB.reason).toContain(shellQuotePath(trickyScript));
     expect(sanitizeDisplayText(nastyTitle).length).toBeLessThanOrEqual(MAX_DISPLAY_TITLE_LENGTH);
 
@@ -282,8 +282,8 @@ describe("browser-lease core", () => {
       { ...baseDeps(convs), scriptPath: trickyScript },
     );
     expect(denyC.reason).toContain("#2 in line");
-    expect(denyC.reason).toContain("#1 'Beta' (conversation://root-b)");
-    expect(denyC.reason).toContain("send_message to 'root-b'");
+    expect(denyC.reason).toContain("#1 'Beta' (agy:root-b)");
+    expect(denyC.reason).toContain("Message 'agy:root-b'");
   });
 
   test("reservation expiry, archival, and yield promote waiter #2 instead of letting newcomer barge in (V4)", async () => {
@@ -309,7 +309,7 @@ describe("browser-lease core", () => {
       baseDeps(convs),
     );
     await handleStop({ conversationId: "root-a", fullyIdle: true }, baseDeps(convs));
-    expect(readState(statePaths(env).leasePath).reservation?.rootConversationId).toBe("root-b");
+    expect(readState(statePaths(env).leasePath).reservation?.rootSessionId).toBe("root-b");
 
     // Beta's reservation expires -> Gamma is automatically promoted, Delta cannot barge in!
     nowSec += 46;
@@ -319,13 +319,13 @@ describe("browser-lease core", () => {
     );
     expect(denyD.decision).toBe("deny");
     expect(denyD.reason).toContain("reserved for 'Gamma'");
-    expect(readState(statePaths(env).leasePath).reservation?.rootConversationId).toBe("root-c");
+    expect(readState(statePaths(env).leasePath).reservation?.rootSessionId).toBe("root-c");
 
     // Gamma yields while Delta is queued behind -> Delta is promoted immediately!
     const yieldC = await handleYield({ conversationId: "root-c" }, baseDeps(convs));
     expect(yieldC.clearedReservation).toBe(true);
-    expect(yieldC.promotedReservation?.rootConversationId).toBe("root-d");
-    expect(yieldC.nextWaiter?.rootConversationId).toBe("root-d");
+    expect(yieldC.promotedReservation?.rootSessionId).toBe("root-d");
+    expect(yieldC.nextWaiter?.rootSessionId).toBe("root-d");
 
     // Delta claims cleanly.
     expect(
@@ -366,8 +366,10 @@ describe("browser-lease core", () => {
     const { leasePath } = statePaths(env);
     const st = readState(leasePath);
     st.waiters.push({
-      rootConversationId: "root-b",
-      conversationId: "root-b",
+      agent: "agy",
+      sessionId: "root-b",
+      rootSessionId: "root-b",
+      peerKey: "agy:root-b",
       title: "Beta",
       enqueuedAt: nowSec - 10,
       updatedAt: nowSec - 10,
@@ -377,7 +379,7 @@ describe("browser-lease core", () => {
 
     await handleStop({ conversationId: "root-a", fullyIdle: true }, baseDeps(convs));
     const after = readState(leasePath);
-    expect(after.reservation?.rootConversationId).toBe("root-b");
+    expect(after.reservation?.rootSessionId).toBe("root-b");
     expect(after.waiters[0]?.expiresAt).toBeGreaterThanOrEqual(nowSec + 45);
   });
 
@@ -424,8 +426,8 @@ describe("browser-lease core", () => {
       { fromId: "root-b", graceSeconds: 60 },
       baseDeps(convs),
     );
-    expect(res.notifyRecipient).toBe("root-c");
-    expect(res.reservedFor.rootConversationId).toBe("root-c");
+    expect(res.notifyRecipient).toBe("agy:root-c");
+    expect(res.reservedFor.rootSessionId).toBe("root-c");
   });
 
   test("handleEnqueue rejects active holder, archived target, caps notes and queue length (V9/V14)", async () => {
@@ -478,7 +480,7 @@ describe("browser-lease core", () => {
 
     // HTTP 200 omitting state keeps lease alive.
     convs["sub-a"] = okConv({ rootId: "root-a", parentId: "root-a", omitState: true });
-    expect((await handleStatus(baseDeps(convs))).lease?.conversationId).toBe("sub-a");
+    expect((await handleStatus(baseDeps(convs))).lease?.sessionId).toBe("sub-a");
 
     // Archiving root reaps running subagent lease.
     convs["root-a"] = okConv({ title: "Parent A", archived: true });
@@ -488,11 +490,13 @@ describe("browser-lease core", () => {
   test("prefetchLookups runs outside lock and finishes concurrently within budget (V1)", async () => {
     const { leasePath, lockPath } = statePaths(env);
     writeState(leasePath, {
-      version: 2,
+      version: 3,
       lease: {
-        conversationId: "root-a",
-        rootConversationId: "root-a",
-        parentConversationId: "",
+        agent: "agy",
+        sessionId: "root-a",
+        rootSessionId: "root-a",
+        parentSessionId: "",
+        peerKey: "agy:root-a",
         holderTitle: "Alpha",
         lastTool: "mcp_chrome_devtools_list_pages",
         acquiredAt: nowSec,
@@ -502,22 +506,27 @@ describe("browser-lease core", () => {
       reservation: null,
       waiters: [
         {
-          rootConversationId: "root-b",
-          conversationId: "root-b",
+          agent: "agy",
+          sessionId: "root-b",
+          rootSessionId: "root-b",
+          peerKey: "agy:root-b",
           title: "Beta",
           enqueuedAt: nowSec + 1,
           updatedAt: nowSec + 1,
           expiresAt: nowSec + 900,
         },
         {
-          rootConversationId: "root-c",
-          conversationId: "root-c",
+          agent: "agy",
+          sessionId: "root-c",
+          rootSessionId: "root-c",
+          peerKey: "agy:root-c",
           title: "Gamma",
           enqueuedAt: nowSec + 2,
           updatedAt: nowSec + 2,
           expiresAt: nowSec + 900,
         },
       ],
+      messageLog: [],
     });
 
     let lockExistedDuringLookup = false;
@@ -552,7 +561,7 @@ describe("browser-lease core", () => {
     expect(resolveConfig({ AGY_BROWSER_LEASE_GRACE_SECONDS: "30abc" }).graceSeconds).toBe(45);
   });
 
-  test("legacy v1 flat state JSON upgrades cleanly and future version 3 throws (V10)", async () => {
+  test("legacy v1/v2 state JSON upgrades cleanly and future version 4 throws (V10)", async () => {
     const { leasePath } = statePaths(env);
     writeFileSync(
       leasePath,
@@ -567,9 +576,36 @@ describe("browser-lease core", () => {
       }),
       "utf8",
     );
-    expect(readState(leasePath).lease?.rootConversationId).toBe("root-a");
+    const v1 = readState(leasePath);
+    expect(v1.version).toBe(3);
+    expect(v1.lease?.rootSessionId).toBe("root-a");
+    expect(v1.lease?.peerKey).toBe("agy:root-a");
 
-    writeFileSync(leasePath, JSON.stringify({ version: 3, lease: null }), "utf8");
+    writeFileSync(
+      leasePath,
+      JSON.stringify({
+        version: 2,
+        lease: {
+          conversationId: "root-a",
+          rootConversationId: "root-a",
+          parentConversationId: "",
+          holderTitle: "Alpha",
+          lastTool: "mcp_chrome_devtools_list_pages",
+          acquiredAt: nowSec - 10,
+          renewedAt: nowSec - 2,
+          expiresAt: nowSec + 290,
+        },
+        reservation: null,
+        waiters: [],
+      }),
+      "utf8",
+    );
+    const v2 = readState(leasePath);
+    expect(v2.version).toBe(3);
+    expect(v2.lease?.peerKey).toBe("agy:root-a");
+    expect(v2.messageLog).toEqual([]);
+
+    writeFileSync(leasePath, JSON.stringify({ version: 4, lease: null }), "utf8");
     expect(() => readState(leasePath)).toThrow(/Unsupported lease state version/);
   });
 
@@ -629,7 +665,13 @@ describe("browser-lease core", () => {
     // writeState cleans up .tmp when rename fails (target is a directory).
     mkdirSync(leasePath);
     expect(() =>
-      writeState(leasePath, { version: 2, lease: null, reservation: null, waiters: [] }),
+      writeState(leasePath, {
+        version: 3,
+        lease: null,
+        reservation: null,
+        waiters: [],
+        messageLog: [],
+      }),
     ).toThrow();
     const leftovers = readdirSync(tmpDir).filter((f) => f.endsWith(".tmp"));
     expect(leftovers).toEqual([]);
@@ -652,11 +694,13 @@ describe("browser-lease core", () => {
   test("stale RUN_STATE_IDLE prefetch does not reap a freshly renewed live lease (V1 regression)", async () => {
     const { leasePath } = statePaths(env);
     writeState(leasePath, {
-      version: 2,
+      version: 3,
       lease: {
-        conversationId: "conv-a",
-        rootConversationId: "conv-a",
-        parentConversationId: "",
+        agent: "agy",
+        sessionId: "conv-a",
+        rootSessionId: "conv-a",
+        parentSessionId: "",
+        peerKey: "agy:conv-a",
         holderTitle: "Alpha",
         lastTool: "mcp_chrome_devtools_list_pages",
         acquiredAt: nowSec - 10,
@@ -665,6 +709,7 @@ describe("browser-lease core", () => {
       },
       reservation: null,
       waiters: [],
+      messageLog: [],
     });
 
     const decision = await handlePre(
@@ -692,7 +737,7 @@ describe("browser-lease core", () => {
       },
     );
     expect(decision.decision).toBe("deny");
-    expect(readState(leasePath).lease?.conversationId).toBe("conv-a");
+    expect(readState(leasePath).lease?.sessionId).toBe("conv-a");
   });
 });
 
@@ -909,9 +954,9 @@ describe("built Node ESM bundle", () => {
     );
     expect(exits).toEqual([0, 0, 0, 0, 0, 0]);
     const afterPar = JSON.parse(run(["status"]).stdout) as {
-      waiters: Array<{ rootConversationId: string }>;
+      waiters: Array<{ rootSessionId: string; peerKey: string }>;
     };
-    const waiterIds = afterPar.waiters.map((w) => w.rootConversationId);
+    const waiterIds = afterPar.waiters.map((w) => w.rootSessionId);
     for (const n of [1, 2, 3, 4, 5, 6]) {
       expect(waiterIds).toContain(`par-${n}`);
     }
@@ -919,8 +964,10 @@ describe("built Node ESM bundle", () => {
     // >64KB piped stdout integrity check via process.exitCode
     const hugeState = readState(statePaths(smokeEnv).leasePath);
     hugeState.waiters = Array.from({ length: 64 }, (_, i) => ({
-      rootConversationId: `bulk-${i}`,
-      conversationId: `bulk-${i}`,
+      agent: "agy" as const,
+      sessionId: `bulk-${i}`,
+      rootSessionId: `bulk-${i}`,
+      peerKey: `agy:bulk-${i}`,
       title: `Title-${i}-${"T".repeat(900)}`,
       enqueuedAt: 1_700_000_000 + i,
       updatedAt: 1_700_000_000 + i,

@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 
 // src/lease.ts
-import path3 from "node:path";
+import { spawn } from "node:child_process";
+import path4 from "node:path";
 import { setTimeout as delay2 } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
@@ -84,7 +85,7 @@ function defaultIsPidAlive(pid) {
   }
 }
 function resolveStateDir(env = process.env) {
-  const override = env.AGY_BROWSER_LEASE_DIR?.trim();
+  const override = env.BROWSER_LEASE_DIR?.trim() || env.AGY_BROWSER_LEASE_DIR?.trim();
   if (override) {
     return override;
   }
@@ -98,7 +99,7 @@ function resolveStateDir(env = process.env) {
       return linuxRuntime;
     }
   }
-  return path.join(os.homedir(), ".gemini", "runtime");
+  return path.join(os.homedir(), ".local", "state", "browser-lease");
 }
 function ensureSafeStateDir(dir) {
   mkdirSync(dir, { recursive: true, mode: 448 });
@@ -121,16 +122,17 @@ function statePaths(env = process.env) {
   ensureSafeStateDir(dir);
   return {
     dir,
-    lockPath: path.join(dir, "agy-browser-lease.lock"),
-    leasePath: path.join(dir, "agy-browser-lease.json")
+    lockPath: path.join(dir, "browser-lease.lock"),
+    leasePath: path.join(dir, "browser-lease.json")
   };
 }
 function emptyState() {
   return {
-    version: 2,
+    version: 3,
     lease: null,
     reservation: null,
-    waiters: []
+    waiters: [],
+    messageLog: []
   };
 }
 function readRegularFileBounded(filePath, maxBytes) {
@@ -163,63 +165,121 @@ function readRegularFileBounded(filePath, maxBytes) {
     closeSync(fd);
   }
 }
+function normalizeAgent(raw) {
+  return raw === "opencode" ? "opencode" : "agy";
+}
+function makePeerKey(agent, rootSessionId) {
+  return `${agent}:${rootSessionId}`;
+}
 function normalizeActiveLease(raw) {
   if (!isRecord(raw)) {
     return null;
   }
-  const rootConversationId = asString(raw.rootConversationId);
-  const conversationId = asString(raw.conversationId) || rootConversationId;
-  if (!rootConversationId) {
+  const agent = normalizeAgent(raw.agent);
+  const rootSessionId = asString(raw.rootSessionId) || asString(raw.rootConversationId);
+  const sessionId = asString(raw.sessionId) || asString(raw.conversationId) || rootSessionId;
+  if (!rootSessionId) {
     return null;
   }
-  return {
-    conversationId,
-    rootConversationId,
-    parentConversationId: asString(raw.parentConversationId),
-    holderTitle: asString(raw.holderTitle) || rootConversationId,
+  const lease = {
+    agent,
+    sessionId,
+    rootSessionId,
+    parentSessionId: asString(raw.parentSessionId) || asString(raw.parentConversationId),
+    peerKey: asString(raw.peerKey) || makePeerKey(agent, rootSessionId),
+    holderTitle: asString(raw.holderTitle) || rootSessionId,
     lastTool: asString(raw.lastTool),
     acquiredAt: asNumber(raw.acquiredAt, 0),
     renewedAt: asNumber(raw.renewedAt, 0),
     expiresAt: asNumber(raw.expiresAt, 0)
   };
+  const locationDir = asString(raw.locationDir);
+  if (locationDir) {
+    lease.locationDir = locationDir;
+  }
+  const pid = asNumber(raw.pid, 0);
+  if (Number.isInteger(pid) && pid > 0) {
+    lease.pid = pid;
+  }
+  return lease;
 }
 function normalizeReservation(raw) {
   if (!isRecord(raw)) {
     return null;
   }
-  const rootConversationId = asString(raw.rootConversationId);
-  if (!rootConversationId) {
+  const agent = normalizeAgent(raw.agent);
+  const rootSessionId = asString(raw.rootSessionId) || asString(raw.rootConversationId);
+  if (!rootSessionId) {
     return null;
   }
-  return {
-    rootConversationId,
-    title: asString(raw.title) || rootConversationId,
-    grantedByRootId: asString(raw.grantedByRootId),
+  const reservation = {
+    agent,
+    rootSessionId,
+    peerKey: asString(raw.peerKey) || makePeerKey(agent, rootSessionId),
+    title: asString(raw.title) || rootSessionId,
+    grantedByPeerKey: asString(raw.grantedByPeerKey) || (asString(raw.grantedByRootId) ? makePeerKey("agy", asString(raw.grantedByRootId)) : ""),
     grantedAt: asNumber(raw.grantedAt, 0),
     expiresAt: asNumber(raw.expiresAt, 0)
   };
+  const locationDir = asString(raw.locationDir);
+  if (locationDir) {
+    reservation.locationDir = locationDir;
+  }
+  return reservation;
 }
 function normalizeWaiter(raw) {
   if (!isRecord(raw)) {
     return null;
   }
-  const rootConversationId = asString(raw.rootConversationId);
-  if (!rootConversationId) {
+  const agent = normalizeAgent(raw.agent);
+  const rootSessionId = asString(raw.rootSessionId) || asString(raw.rootConversationId);
+  if (!rootSessionId) {
     return null;
   }
   const note = typeof raw.note === "string" && raw.note.trim() ? raw.note.trim() : undefined;
   const entry = {
-    rootConversationId,
-    conversationId: asString(raw.conversationId) || rootConversationId,
-    title: asString(raw.title) || rootConversationId,
+    agent,
+    sessionId: asString(raw.sessionId) || asString(raw.conversationId) || rootSessionId,
+    rootSessionId,
+    peerKey: asString(raw.peerKey) || makePeerKey(agent, rootSessionId),
+    title: asString(raw.title) || rootSessionId,
     enqueuedAt: asNumber(raw.enqueuedAt, 0),
     updatedAt: asNumber(raw.updatedAt, 0),
     expiresAt: asNumber(raw.expiresAt, 0)
   };
+  const locationDir = asString(raw.locationDir);
+  if (locationDir) {
+    entry.locationDir = locationDir;
+  }
   if (note !== undefined) {
     entry.note = note;
   }
   return entry;
+}
+var MESSAGE_KINDS = new Set(["request", "handoff", "reply", "notify"]);
+var MAX_MESSAGE_LOG = 64;
+function normalizeMessageLog(raw) {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const entries = [];
+  for (const item of raw) {
+    if (!isRecord(item)) {
+      continue;
+    }
+    const fromPeerKey = asString(item.fromPeerKey);
+    const toPeerKey = asString(item.toPeerKey);
+    const kindRaw = asString(item.kind);
+    const sentAt = asNumber(item.sentAt, 0);
+    if (!fromPeerKey || !toPeerKey || !MESSAGE_KINDS.has(kindRaw) || !sentAt) {
+      continue;
+    }
+    entries.push({ fromPeerKey, toPeerKey, kind: kindRaw, sentAt });
+  }
+  if (entries.length > MAX_MESSAGE_LOG) {
+    return entries.slice(entries.length - MAX_MESSAGE_LOG);
+  }
+  return entries;
 }
 function readState(leasePath) {
   let rawText;
@@ -243,8 +303,25 @@ function readState(leasePath) {
   if (!isRecord(data)) {
     return emptyState();
   }
-  if (data.version !== undefined && data.version !== 2) {
+  if (data.version !== undefined && data.version !== 2 && data.version !== 3) {
     throw new Error(`Unsupported lease state version: ${String(data.version)}`);
+  }
+  if (data.version === 3) {
+    const waitersRaw = Array.isArray(data.waiters) ? data.waiters : [];
+    const waiters = [];
+    for (const item of waitersRaw) {
+      const waiter = normalizeWaiter(item);
+      if (waiter) {
+        waiters.push(waiter);
+      }
+    }
+    return {
+      version: 3,
+      lease: normalizeActiveLease(data.lease),
+      reservation: normalizeReservation(data.reservation),
+      waiters,
+      messageLog: normalizeMessageLog(data.messageLog)
+    };
   }
   if (data.version === 2) {
     const waitersRaw = Array.isArray(data.waiters) ? data.waiters : [];
@@ -256,20 +333,22 @@ function readState(leasePath) {
       }
     }
     return {
-      version: 2,
+      version: 3,
       lease: normalizeActiveLease(data.lease),
       reservation: normalizeReservation(data.reservation),
-      waiters
+      waiters,
+      messageLog: []
     };
   }
   if (typeof data.rootConversationId === "string" && data.rootConversationId.length > 0) {
     const legacy = normalizeActiveLease(data);
     if (legacy) {
       return {
-        version: 2,
+        version: 3,
         lease: legacy,
         reservation: null,
-        waiters: []
+        waiters: [],
+        messageLog: []
       };
     }
   }
@@ -672,15 +751,359 @@ async function resolveIdentity(convId, lookup, env = process.env) {
   };
 }
 
+// src/opencode-api.ts
+import { readFileSync as readFileSync2 } from "node:fs";
+import os3 from "node:os";
+import path3 from "node:path";
+var DEFAULT_OPENCODE_HTTP_TIMEOUT_MS = 1500;
+var LOOPBACK_HOSTNAMES2 = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+var MAX_PARENT_DEPTH = 8;
+var DEFAULT_OPENCODE_SERVICE_INFO_PATHS = [
+  path3.join(os3.homedir(), ".local", "state", "opencode", "service.json"),
+  path3.join(os3.homedir(), ".config", "opencode", "service.json")
+];
+function parseLoopbackBaseUrl2(raw) {
+  const candidate = raw.includes("://") ? raw : `http://${raw}`;
+  let url;
+  try {
+    url = new URL(candidate);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    return null;
+  }
+  if (!LOOPBACK_HOSTNAMES2.has(url.hostname)) {
+    return null;
+  }
+  if (url.username || url.password || url.search || url.hash) {
+    return null;
+  }
+  if (url.pathname !== "/" && url.pathname !== "") {
+    return null;
+  }
+  if (url.port) {
+    if (!/^\d+$/.test(url.port)) {
+      return null;
+    }
+    const port = Number(url.port);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      return null;
+    }
+  }
+  return url.origin;
+}
+function endpointFromRecord(raw, isPidAlive) {
+  const password = asString(raw.password).trim();
+  if (!password) {
+    return null;
+  }
+  const pid = typeof raw.pid === "number" ? raw.pid : Number(raw.pid);
+  if (Number.isInteger(pid) && pid > 0 && !isPidAlive(pid)) {
+    return null;
+  }
+  const rawUrl = asString(raw.url).trim();
+  if (rawUrl) {
+    const baseUrl2 = parseLoopbackBaseUrl2(rawUrl);
+    if (baseUrl2) {
+      return { baseUrl: baseUrl2, username: "opencode", password };
+    }
+  }
+  const host = asString(raw.hostname).trim() || "127.0.0.1";
+  const port = Number(raw.port);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    return null;
+  }
+  const baseUrl = parseLoopbackBaseUrl2(`${host}:${port}`);
+  if (!baseUrl) {
+    return null;
+  }
+  return { baseUrl, username: "opencode", password };
+}
+function resolveOpenCodeEndpoint(env = process.env, serviceInfoPaths = DEFAULT_OPENCODE_SERVICE_INFO_PATHS, isPidAlive = defaultIsPidAlive) {
+  const envUrl = env.OPENCODE_SERVER_URL?.trim();
+  const envPassword = env.OPENCODE_SERVER_PASSWORD?.trim();
+  if (envUrl && envPassword) {
+    const baseUrl = parseLoopbackBaseUrl2(envUrl);
+    if (baseUrl) {
+      return { baseUrl, username: "opencode", password: envPassword };
+    }
+  }
+  const paths = [
+    ...typeof serviceInfoPaths === "string" ? [serviceInfoPaths] : serviceInfoPaths,
+    ...env.OPENCODE_SERVICE_INFO_PATH?.trim() ? [env.OPENCODE_SERVICE_INFO_PATH.trim()] : []
+  ];
+  for (const filePath of paths) {
+    try {
+      const raw = JSON.parse(readFileSync2(filePath, "utf8"));
+      if (!isRecord(raw)) {
+        continue;
+      }
+      const endpoint = endpointFromRecord(raw, isPidAlive);
+      if (endpoint) {
+        return endpoint;
+      }
+    } catch {}
+  }
+  return null;
+}
+function authHeaders(endpoint) {
+  const token = Buffer.from(`${endpoint.username}:${endpoint.password}`, "utf8").toString("base64");
+  return { Authorization: `Basic ${token}` };
+}
+function extractData(raw) {
+  if (isRecord(raw) && "data" in raw) {
+    return raw.data;
+  }
+  return raw;
+}
+function normalizeSessionInfo(raw, fallbackId, active) {
+  const rec = isRecord(raw) ? raw : {};
+  const time = isRecord(rec.time) ? rec.time : {};
+  const archivedAt = Number(time.archived);
+  const archived = rec.archived === true || Number.isFinite(archivedAt) && archivedAt > 0;
+  const location = isRecord(rec.location) ? rec.location : {};
+  const info = {
+    id: asString(rec.id) || fallbackId,
+    title: asString(rec.title) || undefined,
+    runState: active ? "running" : "idle",
+    archived
+  };
+  const parentID = asString(rec.parentID);
+  if (parentID) {
+    info.parentID = parentID;
+  }
+  const locationDir = asString(location.directory);
+  if (locationDir) {
+    info.locationDir = locationDir;
+  }
+  return info;
+}
+function createOpenCodeSessionLookup(options = {}) {
+  const env = options.env ?? process.env;
+  const serviceInfoPaths = options.serviceInfoPaths ?? DEFAULT_OPENCODE_SERVICE_INFO_PATHS;
+  const isPidAlive = options.isPidAlive ?? defaultIsPidAlive;
+  const fetchFn = options.fetchFn ?? fetch;
+  const timeoutMs = Math.min(options.timeoutMs ?? DEFAULT_OPENCODE_HTTP_TIMEOUT_MS, 1500);
+  const cacheTtlMs = options.cacheTtlMs ?? 1000;
+  const sessionCache = new Map;
+  const inFlight = new Map;
+  let activeCache = null;
+  async function fetchActive(endpoint) {
+    try {
+      const response = await fetchFn(`${endpoint.baseUrl}/api/session/active`, {
+        method: "GET",
+        headers: authHeaders(endpoint),
+        redirect: "error",
+        signal: AbortSignal.timeout(timeoutMs)
+      });
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        return null;
+      }
+      const data = extractData(await response.json());
+      if (!isRecord(data)) {
+        return null;
+      }
+      const map = new Map;
+      for (const [id, status] of Object.entries(data)) {
+        const type = isRecord(status) ? asString(status.type) : asString(status);
+        map.set(id, type === "running" || type === "busy");
+      }
+      return map;
+    } catch {
+      return null;
+    }
+  }
+  async function getActiveMap(endpoint) {
+    if (activeCache && activeCache.expiresAtMs > Date.now()) {
+      return activeCache.value;
+    }
+    const value = await fetchActive(endpoint);
+    activeCache = { value, expiresAtMs: Date.now() + cacheTtlMs };
+    return value;
+  }
+  async function fetchOne(endpoint, activeMap, sessionId) {
+    try {
+      const response = await fetchFn(`${endpoint.baseUrl}/api/session/${encodeURIComponent(sessionId)}`, {
+        method: "GET",
+        headers: authHeaders(endpoint),
+        redirect: "error",
+        signal: AbortSignal.timeout(timeoutMs)
+      });
+      if (response.status === 404) {
+        await response.body?.cancel().catch(() => {});
+        return { status: "not_found" };
+      }
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        return { status: "unreachable" };
+      }
+      const data = extractData(await response.json());
+      if (!isRecord(data)) {
+        return { status: "unreachable" };
+      }
+      return {
+        status: "ok",
+        info: normalizeSessionInfo(data, sessionId, activeMap?.get(sessionId) === true)
+      };
+    } catch {
+      return { status: "unreachable" };
+    }
+  }
+  return async (sessionId) => {
+    if (!sessionId) {
+      return { status: "unreachable" };
+    }
+    const cached = sessionCache.get(sessionId);
+    if (cached && cached.expiresAtMs > Date.now()) {
+      return cached.value;
+    }
+    const pending = inFlight.get(sessionId);
+    if (pending) {
+      return pending;
+    }
+    const promise = (async () => {
+      const endpoint = resolveOpenCodeEndpoint(env, serviceInfoPaths, isPidAlive);
+      if (!endpoint) {
+        return { status: "unreachable" };
+      }
+      const activeMap = await getActiveMap(endpoint);
+      return fetchOne(endpoint, activeMap, sessionId);
+    })().then((value) => {
+      sessionCache.set(sessionId, { value, expiresAtMs: Date.now() + cacheTtlMs });
+      return value;
+    }).finally(() => {
+      inFlight.delete(sessionId);
+    });
+    inFlight.set(sessionId, promise);
+    return promise;
+  };
+}
+async function resolveOpenCodeIdentity(sessionId, lookup, env = process.env) {
+  const res = await lookup(sessionId);
+  if (res.status === "ok") {
+    const info = res.info;
+    let rootSessionId = info.id || sessionId;
+    let title = info.title || rootSessionId;
+    let runState = info.runState ?? "";
+    let archived = info.archived === true;
+    let locationDir = info.locationDir;
+    const seen = new Set([sessionId, rootSessionId]);
+    let cursor = info.parentID;
+    let depth = 0;
+    while (cursor && depth < MAX_PARENT_DEPTH && !seen.has(cursor)) {
+      seen.add(cursor);
+      depth += 1;
+      const parentRes = await lookup(cursor);
+      if (parentRes.status !== "ok") {
+        break;
+      }
+      const parent = parentRes.info;
+      rootSessionId = parent.id || cursor;
+      runState = parent.runState || runState;
+      title = parent.title || title;
+      archived = archived || parent.archived === true;
+      if (!locationDir && parent.locationDir) {
+        locationDir = parent.locationDir;
+      }
+      cursor = parent.parentID;
+    }
+    const identity2 = {
+      agent: "opencode",
+      sessionId,
+      rootSessionId,
+      parentSessionId: info.parentID ?? "",
+      peerKey: `opencode:${rootSessionId}`,
+      title,
+      runState,
+      archived,
+      lookupStatus: "ok"
+    };
+    if (locationDir) {
+      identity2.locationDir = locationDir;
+    }
+    return identity2;
+  }
+  const envSession = env.OPENCODE_SESSION_ID;
+  const envRoot = sessionId === envSession ? env.OPENCODE_ROOT_SESSION_ID : undefined;
+  const fallback = envRoot || sessionId;
+  const identity = {
+    agent: "opencode",
+    sessionId,
+    rootSessionId: fallback,
+    parentSessionId: "",
+    peerKey: `opencode:${fallback}`,
+    title: fallback,
+    runState: "",
+    archived: false,
+    lookupStatus: res.status
+  };
+  return identity;
+}
+function parsePeerTarget(raw) {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("agy:")) {
+    return { agent: "agy", sessionId: trimmed.slice(4).trim() };
+  }
+  if (trimmed.startsWith("opencode:")) {
+    return { agent: "opencode", sessionId: trimmed.slice(9).trim() };
+  }
+  if (trimmed.startsWith("ses_")) {
+    return { agent: "opencode", sessionId: trimmed };
+  }
+  return { agent: "agy", sessionId: trimmed };
+}
+async function postOpenCodePrompt(sessionId, text, options = {}) {
+  const env = options.env ?? process.env;
+  const isPidAlive = options.isPidAlive ?? defaultIsPidAlive;
+  const endpoint = resolveOpenCodeEndpoint(env, options.serviceInfoPaths ?? DEFAULT_OPENCODE_SERVICE_INFO_PATHS, isPidAlive);
+  if (!endpoint) {
+    return { delivered: false, detail: "OpenCode service endpoint unavailable" };
+  }
+  const fetchFn = options.fetchFn ?? fetch;
+  const timeoutMs = Math.min(options.timeoutMs ?? 3000, 5000);
+  try {
+    const response = await fetchFn(`${endpoint.baseUrl}/api/session/${encodeURIComponent(sessionId)}/prompt`, {
+      method: "POST",
+      headers: {
+        ...authHeaders(endpoint),
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({ text }),
+      redirect: "error",
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+    if (!response.ok) {
+      const body = await response.text().catch(() => "");
+      return {
+        delivered: false,
+        detail: `OpenCode prompt failed (${response.status}): ${body.slice(0, 200)}`
+      };
+    }
+    await response.body?.cancel().catch(() => {});
+    return { delivered: true };
+  } catch (err) {
+    return {
+      delivered: false,
+      detail: err instanceof Error ? err.message : String(err)
+    };
+  }
+}
+
 // src/lease.ts
 var DEFAULT_LEASE_TTL_SECONDS = 300;
 var DEFAULT_WAIT_MS = 8000;
 var DEFAULT_RESERVATION_GRACE_SECONDS = 45;
 var DEFAULT_WAITER_TTL_SECONDS = 900;
+var DEFAULT_MESSAGE_COOLDOWN_SECONDS = 15;
 var DEFAULT_POLL_INTERVAL_MS = 250;
 var MAX_WAITERS = 64;
 var MAX_NOTE_LENGTH = 500;
 var MAX_DISPLAY_TITLE_LENGTH = 100;
+var MAX_MESSAGE_LENGTH = 400;
+var MESSAGE_LOG_TTL_MS = 300000;
+var BROWSER_PREFIX = "mcp_chrome_devtools_";
 function parseStrictInt(raw) {
   const trimmed = raw.trim();
   if (!/^-?\d+$/.test(trimmed)) {
@@ -711,12 +1134,17 @@ function validateOverrideInt(value, fallback, name, min, max) {
   }
   return value;
 }
+function envInt(env, primary, legacy, fallback, min, max) {
+  const raw = env[primary]?.trim() ? env[primary] : env[legacy];
+  return parseBoundedEnvInt(raw, fallback, min, max);
+}
 function resolveConfig(env = process.env, overrides = {}) {
   return {
-    ttlSeconds: validateOverrideInt(overrides.ttlSeconds, parseBoundedEnvInt(env.AGY_BROWSER_LEASE_TTL_SECONDS, DEFAULT_LEASE_TTL_SECONDS, 15, Number.MAX_SAFE_INTEGER), "ttlSeconds", 15, Number.MAX_SAFE_INTEGER),
-    waitMs: validateOverrideInt(overrides.waitMs, parseBoundedEnvInt(env.AGY_BROWSER_LEASE_WAIT_MS, DEFAULT_WAIT_MS, 0, 12000), "waitMs", 0, 12000),
-    graceSeconds: validateOverrideInt(overrides.graceSeconds, parseBoundedEnvInt(env.AGY_BROWSER_LEASE_GRACE_SECONDS, DEFAULT_RESERVATION_GRACE_SECONDS, 5, 300), "graceSeconds", 5, 300),
-    waiterTtlSeconds: validateOverrideInt(overrides.waiterTtlSeconds, parseBoundedEnvInt(env.AGY_BROWSER_LEASE_WAITER_TTL_SECONDS, DEFAULT_WAITER_TTL_SECONDS, 60, 7200), "waiterTtlSeconds", 60, 7200),
+    ttlSeconds: validateOverrideInt(overrides.ttlSeconds, envInt(env, "BROWSER_LEASE_TTL_SECONDS", "AGY_BROWSER_LEASE_TTL_SECONDS", DEFAULT_LEASE_TTL_SECONDS, 15, Number.MAX_SAFE_INTEGER), "ttlSeconds", 15, Number.MAX_SAFE_INTEGER),
+    waitMs: validateOverrideInt(overrides.waitMs, envInt(env, "BROWSER_LEASE_WAIT_MS", "AGY_BROWSER_LEASE_WAIT_MS", DEFAULT_WAIT_MS, 0, 12000), "waitMs", 0, 12000),
+    graceSeconds: validateOverrideInt(overrides.graceSeconds, envInt(env, "BROWSER_LEASE_GRACE_SECONDS", "AGY_BROWSER_LEASE_GRACE_SECONDS", DEFAULT_RESERVATION_GRACE_SECONDS, 5, 300), "graceSeconds", 5, 300),
+    waiterTtlSeconds: validateOverrideInt(overrides.waiterTtlSeconds, envInt(env, "BROWSER_LEASE_WAITER_TTL_SECONDS", "AGY_BROWSER_LEASE_WAITER_TTL_SECONDS", DEFAULT_WAITER_TTL_SECONDS, 60, 7200), "waiterTtlSeconds", 60, 7200),
+    messageCooldownSeconds: validateOverrideInt(overrides.messageCooldownSeconds, envInt(env, "BROWSER_LEASE_MESSAGE_COOLDOWN_SECONDS", "AGY_BROWSER_LEASE_MESSAGE_COOLDOWN_SECONDS", DEFAULT_MESSAGE_COOLDOWN_SECONDS, 0, 300), "messageCooldownSeconds", 0, 300),
     pollIntervalMs: validateOverrideInt(overrides.pollIntervalMs, DEFAULT_POLL_INTERVAL_MS, "pollIntervalMs", 10, 5000),
     lockTimeoutMs: validateOverrideInt(overrides.lockTimeoutMs, DEFAULT_LOCK_TIMEOUT_MS, "lockTimeoutMs", 100, 60000),
     corruptLockGraceMs: validateOverrideInt(overrides.corruptLockGraceMs, DEFAULT_CORRUPT_LOCK_GRACE_MS, "corruptLockGraceMs", 100, 60000),
@@ -725,9 +1153,9 @@ function resolveConfig(env = process.env, overrides = {}) {
 }
 function defaultScriptPath() {
   try {
-    return path3.resolve(fileURLToPath(import.meta.url));
+    return path4.resolve(fileURLToPath(import.meta.url));
   } catch {
-    return path3.resolve(process.argv[1] ?? "hooks/browser-lease.mjs");
+    return path4.resolve(process.argv[1] ?? "hooks/browser-lease.mjs");
   }
 }
 function sanitizeDisplayText(text, maxLen = MAX_DISPLAY_TITLE_LENGTH) {
@@ -763,59 +1191,100 @@ function makeDepsContext(deps) {
   const sleep = deps.sleep ?? ((ms) => delay2(ms));
   const isPidAlive = deps.isPidAlive ?? defaultIsPidAlive;
   const daemonInfoPath = deps.daemonInfoPath ?? DEFAULT_DAEMON_INFO_PATH;
-  const scriptPath = path3.resolve(deps.scriptPath ?? defaultScriptPath());
+  const scriptPath = path4.resolve(deps.scriptPath ?? defaultScriptPath());
   const effectiveHttpTimeoutMs = Math.min(config.httpTimeoutMs, 1500);
-  const lookup = deps.lookupConversation ?? createCachedLookup((id) => fetchConversation(id, env, daemonInfoPath, isPidAlive, effectiveHttpTimeoutMs));
-  return { env, config, now, monoNowMs, wallNowMs, sleep, isPidAlive, scriptPath, lookup };
+  const lookupConversation = deps.lookupConversation ?? createCachedLookup((id) => fetchConversation(id, env, daemonInfoPath, isPidAlive, effectiveHttpTimeoutMs));
+  const lookupOpenCodeSession = deps.lookupOpenCodeSession ?? createOpenCodeSessionLookup({
+    env,
+    daemonInfoPath,
+    isPidAlive,
+    fetchFn: deps.fetchFn,
+    timeoutMs: effectiveHttpTimeoutMs
+  });
+  return {
+    env,
+    config,
+    now,
+    monoNowMs,
+    wallNowMs,
+    sleep,
+    isPidAlive,
+    scriptPath,
+    lookupConversation,
+    lookupOpenCodeSession,
+    fetchFn: deps.fetchFn,
+    deliverMessage: deps.deliverMessage
+  };
 }
-function isArchivedOrMissing(res) {
-  if (res.status === "not_found") {
+function makePeerKey2(agent, rootSessionId) {
+  return `${agent}:${rootSessionId}`;
+}
+async function resolvePeerIdentity(agent, sessionId, ctx) {
+  if (agent === "opencode") {
+    return resolveOpenCodeIdentity(sessionId, ctx.lookupOpenCodeSession, ctx.env);
+  }
+  const identity = await resolveIdentity(sessionId, ctx.lookupConversation, ctx.env);
+  return {
+    agent: "agy",
+    sessionId: identity.conversationId,
+    rootSessionId: identity.rootConversationId,
+    parentSessionId: identity.parentConversationId,
+    peerKey: makePeerKey2("agy", identity.rootConversationId),
+    title: identity.title,
+    runState: identity.runState,
+    archived: identity.archived,
+    lookupStatus: identity.lookupStatus
+  };
+}
+function isRunningState(agent, runState) {
+  if (!runState) {
     return true;
   }
-  if (res.status === "ok" && isRecord(res.info.annotations) && res.info.annotations.archived === true) {
-    return true;
+  if (agent === "agy") {
+    return runState === "RUN_STATE_RUNNING";
   }
-  return false;
+  return runState === "running" || runState === "RUN_STATE_RUNNING";
 }
-function collectLookupIds(state) {
-  const ids = new Set;
+function lookupMapKey(agent, sessionId) {
+  return `${agent}:${sessionId}`;
+}
+function collectLookupKeys(state) {
+  const keys = new Map;
+  const add = (agent, sessionId) => {
+    if (!sessionId) {
+      return;
+    }
+    keys.set(lookupMapKey(agent, sessionId), { agent, sessionId });
+  };
   if (state.lease) {
-    if (state.lease.conversationId) {
-      ids.add(state.lease.conversationId);
-    }
-    if (state.lease.rootConversationId) {
-      ids.add(state.lease.rootConversationId);
-    }
+    add(state.lease.agent, state.lease.sessionId);
+    add(state.lease.agent, state.lease.rootSessionId);
   }
-  if (state.reservation?.rootConversationId) {
-    ids.add(state.reservation.rootConversationId);
+  if (state.reservation) {
+    add(state.reservation.agent, state.reservation.rootSessionId);
   }
   for (const w of state.waiters) {
-    if (w.rootConversationId) {
-      ids.add(w.rootConversationId);
-    }
+    add(w.agent, w.rootSessionId);
   }
-  return [...ids];
+  return [...keys.values()];
 }
-async function prefetchLookups(ids, lookup, budgetMs) {
+async function prefetchPeerIdentities(keys, ctx, budgetMs) {
   const results = new Map;
-  if (ids.length === 0) {
+  if (keys.length === 0) {
     return results;
   }
   let timer;
   const timeoutPromise = new Promise((resolve) => {
     timer = setTimeout(resolve, budgetMs);
   });
-  const allLookups = Promise.all(ids.map(async (id) => {
+  const all = Promise.all(keys.map(async (key) => {
     try {
-      const res = await lookup(id);
-      results.set(id, res);
-    } catch {
-      results.set(id, { status: "unreachable" });
-    }
+      const identity = key.agent === "opencode" ? await resolveOpenCodeIdentity(key.sessionId, ctx.lookupOpenCodeSession, ctx.env) : await resolvePeerIdentity("agy", key.sessionId, ctx);
+      results.set(lookupMapKey(key.agent, key.sessionId), identity);
+    } catch {}
   })).then(() => {});
   try {
-    await Promise.race([allLookups, timeoutPromise]);
+    await Promise.race([all, timeoutPromise]);
   } finally {
     if (timer !== undefined) {
       clearTimeout(timer);
@@ -823,10 +1292,19 @@ async function prefetchLookups(ids, lookup, budgetMs) {
   }
   return results;
 }
-function lookupFromMap(lookupMap, id) {
-  return lookupMap.get(id) ?? { status: "unreachable" };
+function lookupPeerFromMap(lookupMap, agent, sessionId) {
+  return lookupMap.get(lookupMapKey(agent, sessionId)) ?? null;
 }
-function promoteNextWaiter(state, grantedByRootId, now, graceSeconds) {
+function isArchivedOrMissingPeer(identity) {
+  if (!identity) {
+    return false;
+  }
+  return identity.lookupStatus === "not_found" || identity.archived;
+}
+function peerRef(agent, rootSessionId) {
+  return agent === "agy" ? `conversation://${rootSessionId}` : `opencode://${rootSessionId}`;
+}
+function promoteNextWaiter(state, grantedByPeerKey, now, graceSeconds) {
   const next = state.waiters[0];
   if (!next) {
     state.reservation = null;
@@ -834,22 +1312,27 @@ function promoteNextWaiter(state, grantedByRootId, now, graceSeconds) {
   }
   next.expiresAt = Math.max(next.expiresAt, now + graceSeconds);
   const reservation = {
-    rootConversationId: next.rootConversationId,
+    agent: next.agent,
+    rootSessionId: next.rootSessionId,
+    peerKey: next.peerKey,
     title: next.title,
-    grantedByRootId,
+    grantedByPeerKey,
     grantedAt: now,
     expiresAt: now + graceSeconds
   };
+  if (next.locationDir) {
+    reservation.locationDir = next.locationDir;
+  }
   state.reservation = reservation;
   return reservation;
 }
 function sortAndDedupWaiters(waiters) {
-  const origOrder = waiters.map((w) => w.rootConversationId);
-  const byRoot = new Map;
+  const origOrder = waiters.map((w) => w.peerKey);
+  const byPeer = new Map;
   for (const w of waiters) {
-    const prev = byRoot.get(w.rootConversationId);
+    const prev = byPeer.get(w.peerKey);
     if (!prev) {
-      byRoot.set(w.rootConversationId, { ...w });
+      byPeer.set(w.peerKey, { ...w });
       continue;
     }
     const earliest = Math.min(prev.enqueuedAt, w.enqueuedAt);
@@ -861,55 +1344,62 @@ function sortAndDedupWaiters(waiters) {
         merged.note = fallbackNote;
       }
     }
-    byRoot.set(w.rootConversationId, merged);
+    if (!merged.locationDir) {
+      const fallbackDir = prev.locationDir ?? w.locationDir;
+      if (fallbackDir) {
+        merged.locationDir = fallbackDir;
+      }
+    }
+    byPeer.set(w.peerKey, merged);
   }
-  const sorted = [...byRoot.values()].sort((a, b) => a.enqueuedAt - b.enqueuedAt);
-  const changed = sorted.length !== origOrder.length || sorted.some((w, idx) => w.rootConversationId !== origOrder[idx]);
+  const sorted = [...byPeer.values()].sort((a, b) => a.enqueuedAt - b.enqueuedAt);
+  const changed = sorted.length !== origOrder.length || sorted.some((w, idx) => w.peerKey !== origOrder[idx]);
   return { waiters: sorted, changed };
 }
 function snapshotLeaseMatches(snapshotLease, currentLease) {
-  return snapshotLease !== null && snapshotLease.conversationId === currentLease.conversationId && snapshotLease.acquiredAt === currentLease.acquiredAt && snapshotLease.renewedAt === currentLease.renewedAt;
+  return snapshotLease !== null && snapshotLease.agent === currentLease.agent && snapshotLease.sessionId === currentLease.sessionId && snapshotLease.acquiredAt === currentLease.acquiredAt && snapshotLease.renewedAt === currentLease.renewedAt;
 }
 function applyPrune(state, now, config, lookupMap, options) {
   let changed = false;
-  let reapedLeaseRootId = null;
-  let expiredReservationRootId = null;
+  let reapedLeasePeerKey = null;
+  let expiredReservationPeerKey = null;
   let leaseStateLabel = "UNKNOWN";
   if (state.lease) {
     const lease = state.lease;
     if (lease.expiresAt <= now) {
-      reapedLeaseRootId = lease.rootConversationId;
+      reapedLeasePeerKey = lease.peerKey;
       state.lease = null;
       leaseStateLabel = "EXPIRED";
       changed = true;
     } else {
       const leaseMatchesSnapshot = options?.snapshotLease === undefined || snapshotLeaseMatches(options.snapshotLease, lease);
-      const convRes = lookupFromMap(lookupMap, lease.conversationId);
-      const rootRes = lease.conversationId !== lease.rootConversationId ? lookupFromMap(lookupMap, lease.rootConversationId) : convRes;
-      if (leaseMatchesSnapshot && isArchivedOrMissing(convRes)) {
-        reapedLeaseRootId = lease.rootConversationId;
+      const convRes = lookupPeerFromMap(lookupMap, lease.agent, lease.sessionId);
+      const rootRes = lease.sessionId !== lease.rootSessionId ? lookupPeerFromMap(lookupMap, lease.agent, lease.rootSessionId) : convRes;
+      if (leaseMatchesSnapshot && isArchivedOrMissingPeer(convRes)) {
+        reapedLeasePeerKey = lease.peerKey;
         state.lease = null;
-        leaseStateLabel = convRes.status === "not_found" ? "NOT_FOUND" : "ARCHIVED";
+        leaseStateLabel = convRes?.lookupStatus === "not_found" ? "NOT_FOUND" : "ARCHIVED";
         changed = true;
-      } else if (leaseMatchesSnapshot && lease.conversationId !== lease.rootConversationId && isArchivedOrMissing(rootRes)) {
-        reapedLeaseRootId = lease.rootConversationId;
+      } else if (leaseMatchesSnapshot && lease.sessionId !== lease.rootSessionId && isArchivedOrMissingPeer(rootRes)) {
+        reapedLeasePeerKey = lease.peerKey;
         state.lease = null;
-        leaseStateLabel = rootRes.status === "not_found" ? "NOT_FOUND" : "ARCHIVED";
+        leaseStateLabel = rootRes?.lookupStatus === "not_found" ? "NOT_FOUND" : "ARCHIVED";
         changed = true;
-      } else if (leaseMatchesSnapshot && convRes.status === "ok") {
-        const st = isRecord(convRes.info.state) ? convRes.info.state : {};
-        const runState = asString(st.runState);
-        if (runState && runState !== "RUN_STATE_RUNNING") {
-          reapedLeaseRootId = lease.rootConversationId;
+      } else if (leaseMatchesSnapshot && convRes && convRes.lookupStatus === "ok") {
+        const runState = convRes.runState;
+        if (runState && !isRunningState(lease.agent, runState)) {
+          reapedLeasePeerKey = lease.peerKey;
           state.lease = null;
           leaseStateLabel = runState;
           changed = true;
         } else {
           leaseStateLabel = runState || "UNKNOWN";
-          const ann = isRecord(convRes.info.annotations) ? convRes.info.annotations : {};
-          const freshTitle = asString(ann.title) || asString(st.summary);
-          if (lease.conversationId === lease.rootConversationId && freshTitle && freshTitle !== lease.holderTitle) {
-            lease.holderTitle = freshTitle;
+          if (lease.sessionId === lease.rootSessionId && convRes.title && convRes.title !== lease.holderTitle) {
+            lease.holderTitle = convRes.title;
+            changed = true;
+          }
+          if (convRes.locationDir && lease.locationDir !== convRes.locationDir) {
+            lease.locationDir = convRes.locationDir;
             changed = true;
           }
         }
@@ -921,13 +1411,13 @@ function applyPrune(state, now, config, lookupMap, options) {
   if (state.reservation) {
     const reservation = state.reservation;
     if (reservation.expiresAt <= now) {
-      expiredReservationRootId = reservation.rootConversationId;
+      expiredReservationPeerKey = reservation.peerKey;
       state.reservation = null;
       changed = true;
     } else {
-      const res = lookupFromMap(lookupMap, reservation.rootConversationId);
-      if (isArchivedOrMissing(res)) {
-        expiredReservationRootId = reservation.rootConversationId;
+      const res = lookupPeerFromMap(lookupMap, reservation.agent, reservation.rootSessionId);
+      if (isArchivedOrMissingPeer(res)) {
+        expiredReservationPeerKey = reservation.peerKey;
         state.reservation = null;
         changed = true;
       }
@@ -943,24 +1433,29 @@ function applyPrune(state, now, config, lookupMap, options) {
       changed = true;
       continue;
     }
-    if (state.lease && waiter.rootConversationId === state.lease.rootConversationId) {
+    if (state.lease && waiter.peerKey === state.lease.peerKey) {
       changed = true;
       continue;
     }
-    if (expiredReservationRootId && waiter.rootConversationId === expiredReservationRootId) {
+    if (expiredReservationPeerKey && waiter.peerKey === expiredReservationPeerKey) {
       changed = true;
       continue;
     }
-    const wRes = lookupFromMap(lookupMap, waiter.rootConversationId);
-    if (isArchivedOrMissing(wRes)) {
+    const wRes = lookupPeerFromMap(lookupMap, waiter.agent, waiter.rootSessionId);
+    if (isArchivedOrMissingPeer(wRes)) {
       changed = true;
       continue;
     }
     activeWaiters.push(waiter);
   }
   state.waiters = activeWaiters;
-  if ((reapedLeaseRootId !== null || expiredReservationRootId !== null) && state.lease === null && state.reservation === null && state.waiters.length > 0) {
-    promoteNextWaiter(state, reapedLeaseRootId ?? expiredReservationRootId ?? "", now, config.graceSeconds);
+  const prunedLog = state.messageLog.filter((entry) => now - entry.sentAt <= MESSAGE_LOG_TTL_MS / 1000);
+  if (prunedLog.length !== state.messageLog.length) {
+    state.messageLog = prunedLog;
+    changed = true;
+  }
+  if ((reapedLeasePeerKey !== null || expiredReservationPeerKey !== null) && state.lease === null && state.reservation === null && state.waiters.length > 0) {
+    promoteNextWaiter(state, reapedLeasePeerKey ?? expiredReservationPeerKey ?? "", now, config.graceSeconds);
     changed = true;
   }
   return { state, changed, leaseStateLabel };
@@ -974,17 +1469,22 @@ function sanitizeNote(note) {
 }
 function upsertWaiter(state, identity, now, config, note) {
   const cleanNote = sanitizeNote(note);
-  const existing = state.waiters.find((w) => w.rootConversationId === identity.rootConversationId);
+  const existing = state.waiters.find((w) => w.peerKey === identity.peerKey);
   if (existing) {
-    existing.conversationId = identity.conversationId;
+    existing.agent = identity.agent;
+    existing.sessionId = identity.sessionId;
+    existing.rootSessionId = identity.rootSessionId;
     existing.title = identity.title;
     existing.updatedAt = now;
     existing.expiresAt = now + config.waiterTtlSeconds;
+    if (identity.locationDir) {
+      existing.locationDir = identity.locationDir;
+    }
     if (cleanNote !== undefined) {
       existing.note = cleanNote;
     }
     state.waiters = sortAndDedupWaiters(state.waiters).waiters;
-    const idx2 = state.waiters.findIndex((w) => w.rootConversationId === identity.rootConversationId);
+    const idx2 = state.waiters.findIndex((w) => w.peerKey === identity.peerKey);
     const updated = state.waiters[idx2] ?? existing;
     return { entry: updated, position: idx2 + 1 };
   }
@@ -992,31 +1492,36 @@ function upsertWaiter(state, identity, now, config, note) {
     return null;
   }
   const entry = {
-    rootConversationId: identity.rootConversationId,
-    conversationId: identity.conversationId,
+    agent: identity.agent,
+    sessionId: identity.sessionId,
+    rootSessionId: identity.rootSessionId,
+    peerKey: identity.peerKey,
     title: identity.title,
     enqueuedAt: now,
     updatedAt: now,
     expiresAt: now + config.waiterTtlSeconds
   };
+  if (identity.locationDir) {
+    entry.locationDir = identity.locationDir;
+  }
   if (cleanNote !== undefined) {
     entry.note = cleanNote;
   }
   state.waiters.push(entry);
   state.waiters = sortAndDedupWaiters(state.waiters).waiters;
-  const idx = state.waiters.findIndex((w) => w.rootConversationId === identity.rootConversationId);
+  const idx = state.waiters.findIndex((w) => w.peerKey === identity.peerKey);
   return { entry: state.waiters[idx] ?? entry, position: idx + 1 };
 }
-function removeRootFromWaiters(state, rootId) {
+function removePeerFromWaiters(state, peerKey) {
   const before = state.waiters.length;
-  state.waiters = state.waiters.filter((w) => w.rootConversationId !== rootId);
+  state.waiters = state.waiters.filter((w) => w.peerKey !== peerKey);
   return state.waiters.length !== before;
 }
 function formatPeersAhead(peers) {
   if (peers.length === 0) {
     return "none";
   }
-  return peers.map((peer, idx) => `#${idx + 1} '${sanitizeDisplayText(peer.title)}' (conversation://${peer.rootConversationId})`).join(", ");
+  return peers.map((peer, idx) => `#${idx + 1} '${sanitizeDisplayText(peer.title)}' (${peer.peerKey})`).join(", ");
 }
 function formatLeaseDenial(lease, leaseStateLabel, position, ahead, now, scriptPath) {
   const ttlLeft = Math.max(1, Math.trunc(lease.expiresAt - now));
@@ -1025,54 +1530,69 @@ function formatLeaseDenial(lease, leaseStateLabel, position, ahead, now, scriptP
   const lastAhead = ahead[ahead.length - 1];
   let coordination;
   if (position === null) {
-    coordination = `Waiter queue is full (${MAX_WAITERS} peers). Call send_message to '${lease.rootConversationId}' to request a handoff ping once Chrome frees up.`;
+    coordination = `Waiter queue is full (${MAX_WAITERS} peers). Message the holder '${lease.peerKey}' with the browser_lease_message tool or CLI 'message' to request a handoff ping once Chrome frees up.`;
   } else if (position === 1) {
-    coordination = `You are #1 in line. Call send_message to recipient '${lease.rootConversationId}' with your task and urgency to request a handoff ping, then end your turn without polling.`;
+    coordination = `You are #1 in line. Message the holder '${lease.peerKey}' with your task and urgency to request a handoff ping, then end your turn without polling.`;
   } else {
-    coordination = `You are #${position} in line (ahead: ${formatPeersAhead(ahead)}). Call send_message to '${lastAhead?.rootConversationId ?? lease.rootConversationId}' to chain a handoff ping (only message the holder and peers ahead when urgent to negotiate priority).`;
+    coordination = `You are #${position} in line (ahead: ${formatPeersAhead(ahead)}). Message '${lastAhead?.peerKey ?? lease.peerKey}' to chain a handoff ping (only message the holder and peers ahead when urgent to negotiate priority).`;
   }
-  return `Shared Chrome browser session is currently leased by '${holderTitle}' ` + `(conversation://${lease.rootConversationId}, state=${leaseStateLabel}, ttl=${ttlLeft}s). ` + `${coordination} ` + `Helper CLI (see browser-lease skill): node ${quotedScript} <status|yield|enqueue>.`;
+  return `Shared Chrome browser session is currently leased by '${holderTitle}' ` + `(${peerRef(lease.agent, lease.rootSessionId)}, peer=${lease.peerKey}, state=${leaseStateLabel}, ttl=${ttlLeft}s). ` + `${coordination} ` + `Helper CLI (see browser-lease skill): node ${quotedScript} <status|yield|enqueue|message>.`;
 }
 function formatReservationDenial(reservation, position, ahead, now, scriptPath) {
   const graceLeft = Math.max(1, Math.trunc(reservation.expiresAt - now));
   const resTitle = sanitizeDisplayText(reservation.title);
   const quotedScript = shellQuotePath(scriptPath);
-  const otherAhead = ahead.filter((p) => p.rootConversationId !== reservation.rootConversationId);
+  const otherAhead = ahead.filter((p) => p.peerKey !== reservation.peerKey);
   const aheadSummary = otherAhead.length > 0 ? ` (also ahead: ${formatPeersAhead(otherAhead)})` : "";
   let coordination;
   if (position === null) {
-    coordination = `Waiter queue is full (${MAX_WAITERS} peers). Call send_message to '${reservation.rootConversationId}' if you need to coordinate priority${aheadSummary}.`;
-  } else if (position === 1 || position === 2 && ahead[0]?.rootConversationId === reservation.rootConversationId) {
-    coordination = `You are #${position} in line. Call send_message to '${reservation.rootConversationId}' if you need to coordinate priority${aheadSummary}, then end your turn without polling.`;
+    coordination = `Waiter queue is full (${MAX_WAITERS} peers). Message '${reservation.peerKey}' if you need to coordinate priority${aheadSummary}.`;
+  } else if (position === 1 || position === 2 && ahead[0]?.peerKey === reservation.peerKey) {
+    coordination = `You are #${position} in line. Message '${reservation.peerKey}' if you need to coordinate priority${aheadSummary}, then end your turn without polling.`;
   } else {
-    coordination = `You are #${position} in line. Call send_message to '${otherAhead[otherAhead.length - 1]?.rootConversationId ?? reservation.rootConversationId}' to chain a handoff ping${aheadSummary}.`;
+    coordination = `You are #${position} in line. Message '${otherAhead[otherAhead.length - 1]?.peerKey ?? reservation.peerKey}' to chain a handoff ping${aheadSummary}.`;
   }
-  return `Shared Chrome browser session is reserved for '${resTitle}' ` + `(conversation://${reservation.rootConversationId}, grace=${graceLeft}s) during handoff. ` + `${coordination} ` + `Helper CLI (see browser-lease skill): node ${quotedScript} <status|yield|enqueue>.`;
+  return `Shared Chrome browser session is reserved for '${resTitle}' ` + `(${peerRef(reservation.agent, reservation.rootSessionId)}, peer=${reservation.peerKey}, grace=${graceLeft}s) during handoff. ` + `${coordination} ` + `Helper CLI (see browser-lease skill): node ${quotedScript} <status|yield|enqueue|message>.`;
 }
 function formatSiblingDenial(lease, scriptPath) {
   const quotedScript = shellQuotePath(scriptPath);
-  return `Another subagent (${lease.conversationId}) inside this same conversation ` + `(conversation://${lease.rootConversationId}) already holds the shared Chrome browser lease. ` + "Serialize browser subagents within a conversation instead of running them in parallel. " + `Helper CLI (see browser-lease skill): node ${quotedScript} status.`;
+  return `Another subagent (${lease.sessionId}) inside this same conversation ` + `(${peerRef(lease.agent, lease.rootSessionId)}, peer=${lease.peerKey}) already holds the shared Chrome browser lease. ` + "Serialize browser subagents within a conversation instead of running them in parallel. " + `Helper CLI (see browser-lease skill): node ${quotedScript} status.`;
 }
-function matchOfflineRoot(state, convId) {
-  if (state.lease?.conversationId === convId) {
-    return state.lease.rootConversationId;
+function matchOfflineIdentity(state, identity) {
+  if (identity.lookupStatus !== "unreachable") {
+    return identity;
   }
-  const waiter = state.waiters.find((w) => w.conversationId === convId);
-  return waiter?.rootConversationId ?? null;
+  if (state.lease?.sessionId === identity.sessionId && state.lease.agent === identity.agent) {
+    return {
+      ...identity,
+      rootSessionId: state.lease.rootSessionId,
+      peerKey: state.lease.peerKey,
+      locationDir: identity.locationDir ?? state.lease.locationDir
+    };
+  }
+  const waiter = state.waiters.find((w) => w.agent === identity.agent && w.sessionId === identity.sessionId);
+  if (waiter) {
+    return {
+      ...identity,
+      rootSessionId: waiter.rootSessionId,
+      peerKey: waiter.peerKey,
+      title: waiter.title,
+      locationDir: identity.locationDir ?? waiter.locationDir
+    };
+  }
+  const reservation = state.reservation;
+  if (reservation && reservation.agent === identity.agent && reservation.rootSessionId === identity.rootSessionId) {
+    return {
+      ...identity,
+      rootSessionId: reservation.rootSessionId,
+      peerKey: reservation.peerKey,
+      locationDir: identity.locationDir ?? reservation.locationDir
+    };
+  }
+  return identity;
 }
-async function handlePre(payload, deps = {}) {
-  const toolCall = isRecord(payload.toolCall) ? payload.toolCall : {};
-  const toolName = asString(toolCall.name);
-  if (!toolName.startsWith("mcp_chrome_devtools_")) {
-    return {};
-  }
+async function acquireLease(request, deps = {}) {
   const ctx = makeDepsContext(deps);
-  const convId = asString(payload.conversationId) || ctx.env.ANTIGRAVITY_CONVERSATION_ID || "";
-  if (!convId) {
-    return {};
-  }
-  const deadlineMs = ctx.monoNowMs() + ctx.config.waitMs;
-  let identity = await resolveIdentity(convId, ctx.lookup, ctx.env);
   const { lockPath, leasePath } = statePaths(ctx.env);
   const lockOpts = {
     timeoutMs: ctx.config.lockTimeoutMs,
@@ -1081,39 +1601,53 @@ async function handlePre(payload, deps = {}) {
     nowMs: ctx.wallNowMs,
     sleep: ctx.sleep
   };
+  const deadlineMs = ctx.monoNowMs() + ctx.config.waitMs;
+  let identity = await resolvePeerIdentity(request.agent, request.sessionId, ctx);
   while (true) {
     const snapshot = readState(leasePath);
-    const lookupMap = await prefetchLookups(collectLookupIds(snapshot), ctx.lookup, Math.min(ctx.config.httpTimeoutMs, 1500));
+    const lookupMap = await prefetchPeerIdentities(collectLookupKeys(snapshot), ctx, Math.min(ctx.config.httpTimeoutMs, 1500));
     const outcome = await withFileLock(lockPath, async () => {
       const now = ctx.now();
       const rawState = readState(leasePath);
       const { state, changed, leaseStateLabel } = applyPrune(rawState, now, ctx.config, lookupMap, { snapshotLease: snapshot.lease });
-      const effectiveRootId = identity.lookupStatus === "unreachable" ? matchOfflineRoot(state, convId) ?? identity.rootConversationId : identity.rootConversationId;
-      const effectiveIdentity = effectiveRootId === identity.rootConversationId ? identity : { ...identity, rootConversationId: effectiveRootId };
+      const effectiveIdentity = matchOfflineIdentity(state, identity);
+      const locationDir = request.locationDir ?? effectiveIdentity.locationDir;
+      const makeLease = (acquiredAt) => {
+        const next = {
+          agent: request.agent,
+          sessionId: request.sessionId,
+          rootSessionId: effectiveIdentity.rootSessionId,
+          parentSessionId: effectiveIdentity.parentSessionId,
+          peerKey: effectiveIdentity.peerKey,
+          holderTitle: effectiveIdentity.title,
+          lastTool: request.toolName,
+          acquiredAt,
+          renewedAt: now,
+          expiresAt: now + ctx.config.ttlSeconds
+        };
+        if (locationDir) {
+          next.locationDir = locationDir;
+        }
+        if (request.pid !== undefined) {
+          next.pid = request.pid;
+        }
+        return next;
+      };
       const lease = state.lease;
       if (lease) {
-        const isOwnLease = lease.conversationId === convId;
-        const isParentToChild = lease.rootConversationId === effectiveRootId && (effectiveIdentity.parentConversationId === lease.conversationId || effectiveRootId === lease.conversationId);
+        const isOwnLease = lease.agent === request.agent && lease.sessionId === request.sessionId;
+        const isParentToChild = lease.peerKey === effectiveIdentity.peerKey && (effectiveIdentity.parentSessionId === lease.sessionId || effectiveIdentity.rootSessionId === lease.sessionId);
         if (isOwnLease || isParentToChild) {
-          state.lease = {
-            conversationId: convId,
-            rootConversationId: effectiveRootId,
-            parentConversationId: effectiveIdentity.parentConversationId,
-            holderTitle: effectiveIdentity.title,
-            lastTool: toolName,
-            acquiredAt: lease.acquiredAt,
-            renewedAt: now,
-            expiresAt: now + ctx.config.ttlSeconds
-          };
-          removeRootFromWaiters(state, effectiveRootId);
-          if (state.reservation?.rootConversationId === effectiveRootId) {
+          state.lease = makeLease(lease.acquiredAt);
+          removePeerFromWaiters(state, effectiveIdentity.peerKey);
+          if (state.reservation?.peerKey === effectiveIdentity.peerKey) {
             state.reservation = null;
           }
           writeState(leasePath, state);
           return { done: true, decision: { decision: "allow" } };
         }
         const canWaitMore2 = ctx.monoNowMs() < deadlineMs;
-        if (lease.rootConversationId === effectiveRootId) {
+        if (lease.peerKey === effectiveIdentity.peerKey) {
           if (canWaitMore2) {
             if (changed) {
               writeState(leasePath, state);
@@ -1150,21 +1684,12 @@ async function handlePre(payload, deps = {}) {
         };
       }
       const reservation = state.reservation;
-      if (!reservation || reservation.rootConversationId === effectiveRootId) {
-        state.lease = {
-          conversationId: convId,
-          rootConversationId: effectiveRootId,
-          parentConversationId: effectiveIdentity.parentConversationId,
-          holderTitle: effectiveIdentity.title,
-          lastTool: toolName,
-          acquiredAt: now,
-          renewedAt: now,
-          expiresAt: now + ctx.config.ttlSeconds
-        };
-        if (reservation?.rootConversationId === effectiveRootId) {
+      if (!reservation || reservation.peerKey === effectiveIdentity.peerKey) {
+        state.lease = makeLease(now);
+        if (reservation?.peerKey === effectiveIdentity.peerKey) {
           state.reservation = null;
         }
-        removeRootFromWaiters(state, effectiveRootId);
+        removePeerFromWaiters(state, effectiveIdentity.peerKey);
         writeState(leasePath, state);
         return { done: true, decision: { decision: "allow" } };
       }
@@ -1194,45 +1719,54 @@ async function handlePre(payload, deps = {}) {
     if (remainingMs > 0) {
       await ctx.sleep(Math.min(ctx.config.pollIntervalMs, remainingMs));
       if (identity.lookupStatus === "unreachable") {
-        identity = await resolveIdentity(convId, ctx.lookup, ctx.env);
+        identity = await resolvePeerIdentity(request.agent, request.sessionId, ctx);
       }
     }
   }
 }
-async function handleStop(payload, deps = {}) {
-  if (payload.fullyIdle === false) {
+async function handlePre(payload, deps = {}) {
+  const toolCall = isRecord(payload.toolCall) ? payload.toolCall : {};
+  const toolName = asString(toolCall.name);
+  if (!toolName.startsWith(BROWSER_PREFIX)) {
     return {};
   }
-  const ctx = makeDepsContext(deps);
-  const convId = asString(payload.conversationId) || ctx.env.ANTIGRAVITY_CONVERSATION_ID || "";
+  const env = deps.env ?? process.env;
+  const convId = asString(payload.conversationId) || env.ANTIGRAVITY_CONVERSATION_ID || "";
   if (!convId) {
     return {};
   }
+  return acquireLease({ agent: "agy", sessionId: convId, toolName }, deps);
+}
+async function releaseBySession(request, deps = {}) {
+  const ctx = makeDepsContext(deps);
   const { lockPath, leasePath } = statePaths(ctx.env);
   const snapshot = readState(leasePath);
-  const lookupMap = await prefetchLookups(collectLookupIds(snapshot), ctx.lookup, Math.min(ctx.config.httpTimeoutMs, 1500));
-  await withFileLock(lockPath, async () => {
+  const lookupMap = await prefetchPeerIdentities(collectLookupKeys(snapshot), ctx, Math.min(ctx.config.httpTimeoutMs, 1500));
+  return withFileLock(lockPath, async () => {
     const now = ctx.now();
     const rawState = readState(leasePath);
     const { state, changed } = applyPrune(rawState, now, ctx.config, lookupMap, {
       snapshotLease: snapshot.lease
     });
     let dirty = changed;
+    let released = false;
     if (state.lease) {
-      const ownsDirect = state.lease.conversationId === convId;
-      const ownsRootIdle = convId === state.lease.rootConversationId && payload.fullyIdle === true;
+      const ownsDirect = state.lease.agent === request.agent && state.lease.sessionId === request.sessionId;
+      const ownsRootIdle = request.fullyIdle === true && state.lease.agent === request.agent && state.lease.rootSessionId === request.sessionId;
       if (ownsDirect || ownsRootIdle) {
-        const releasedRoot = state.lease.rootConversationId;
+        const releasedPeerKey = state.lease.peerKey;
         state.lease = null;
         dirty = true;
+        released = true;
         if (state.reservation === null && state.waiters.length > 0) {
-          promoteNextWaiter(state, releasedRoot, now, ctx.config.graceSeconds);
+          promoteNextWaiter(state, releasedPeerKey, now, ctx.config.graceSeconds);
         }
       }
     }
     if (dirty) {
       writeState(leasePath, state);
     }
+    return { released };
   }, {
     timeoutMs: ctx.config.lockTimeoutMs,
     corruptGraceMs: ctx.config.corruptLockGraceMs,
@@ -1240,13 +1774,24 @@ async function handleStop(payload, deps = {}) {
     nowMs: ctx.wallNowMs,
     sleep: ctx.sleep
   });
+}
+async function handleStop(payload, deps = {}) {
+  if (payload.fullyIdle === false) {
+    return {};
+  }
+  const env = deps.env ?? process.env;
+  const convId = asString(payload.conversationId) || env.ANTIGRAVITY_CONVERSATION_ID || "";
+  if (!convId) {
+    return {};
+  }
+  await releaseBySession({ agent: "agy", sessionId: convId, fullyIdle: payload.fullyIdle === true }, deps);
   return {};
 }
 async function handleStatus(deps = {}) {
   const ctx = makeDepsContext(deps);
   const { lockPath, leasePath } = statePaths(ctx.env);
   const snapshot = readState(leasePath);
-  const lookupMap = await prefetchLookups(collectLookupIds(snapshot), ctx.lookup, Math.min(ctx.config.httpTimeoutMs, 1500));
+  const lookupMap = await prefetchPeerIdentities(collectLookupKeys(snapshot), ctx, Math.min(ctx.config.httpTimeoutMs, 1500));
   return withFileLock(lockPath, async () => {
     const now = ctx.now();
     const rawState = readState(leasePath);
@@ -1261,7 +1806,8 @@ async function handleStatus(deps = {}) {
       scriptPath: ctx.scriptPath,
       lease: state.lease,
       reservation: state.reservation,
-      waiters: state.waiters
+      waiters: state.waiters,
+      messageLog: state.messageLog
     };
   }, {
     timeoutMs: ctx.config.lockTimeoutMs,
@@ -1271,15 +1817,51 @@ async function handleStatus(deps = {}) {
     sleep: ctx.sleep
   });
 }
-async function handleHandoff(targetId, options = {}, deps = {}) {
-  const trimmedTarget = targetId.trim();
+function resolveCallerRef(options) {
+  if (options.agent && options.sessionId) {
+    return { agent: options.agent, sessionId: options.sessionId };
+  }
+  const raw = options.from ?? options.peer ?? options.conversationId;
+  if (raw?.trim()) {
+    const parsed = parsePeerTarget(raw);
+    if (parsed.sessionId) {
+      return parsed;
+    }
+  }
+  if (options.sessionId?.trim()) {
+    const parsed = parsePeerTarget(options.sessionId);
+    return parsed;
+  }
+  const agyId = options.env.ANTIGRAVITY_CONVERSATION_ID?.trim();
+  if (agyId) {
+    return { agent: "agy", sessionId: agyId };
+  }
+  const ocId = options.env.OPENCODE_SESSION_ID?.trim();
+  if (ocId) {
+    return { agent: "opencode", sessionId: ocId };
+  }
+  if (options.force) {
+    return null;
+  }
+  return null;
+}
+async function handleHandoff(target, options = {}, deps = {}) {
+  const trimmedTarget = target.trim();
   if (!trimmedTarget) {
-    throw new Error("handoff requires a <targetConversationId>");
+    throw new Error("handoff requires a <target>");
   }
   const ctx = makeDepsContext(deps);
-  const callerConvId = options.fromId?.trim() || ctx.env.ANTIGRAVITY_CONVERSATION_ID || "";
-  if (!callerConvId && !options.force) {
-    throw new Error("Unable to determine caller conversation ID; pass --from or --force");
+  const targetRef = parsePeerTarget(trimmedTarget);
+  if (!targetRef.sessionId) {
+    throw new Error("handoff requires a non-empty target peer");
+  }
+  const callerRef = resolveCallerRef({
+    from: options.from ?? options.fromId,
+    env: ctx.env,
+    force: options.force
+  });
+  if (!callerRef && !options.force) {
+    throw new Error("Unable to determine caller peer; pass --from <agent:id> or --force");
   }
   let graceSeconds = ctx.config.graceSeconds;
   if (options.graceSeconds !== undefined) {
@@ -1291,67 +1873,85 @@ async function handleHandoff(targetId, options = {}, deps = {}) {
   const { lockPath, leasePath } = statePaths(ctx.env);
   const snapshot = readState(leasePath);
   const [callerIdentity, targetIdentity, lookupMap] = await Promise.all([
-    callerConvId ? resolveIdentity(callerConvId, ctx.lookup, ctx.env) : Promise.resolve(null),
-    resolveIdentity(trimmedTarget, ctx.lookup, ctx.env),
-    prefetchLookups(collectLookupIds(snapshot), ctx.lookup, Math.min(ctx.config.httpTimeoutMs, 1500))
+    callerRef ? resolvePeerIdentity(callerRef.agent, callerRef.sessionId, ctx) : Promise.resolve(null),
+    resolvePeerIdentity(targetRef.agent, targetRef.sessionId, ctx),
+    prefetchPeerIdentities(collectLookupKeys(snapshot), ctx, Math.min(ctx.config.httpTimeoutMs, 1500))
   ]);
   if (targetIdentity.lookupStatus === "not_found" || targetIdentity.archived) {
-    throw new Error(`Cannot hand off Chrome to missing or archived conversation '${trimmedTarget}'`);
+    throw new Error(`Cannot hand off Chrome to missing or archived peer '${trimmedTarget}'`);
   }
-  return withFileLock(lockPath, async () => {
+  const result = await withFileLock(lockPath, async () => {
     const now = ctx.now();
     const rawState = readState(leasePath);
     const { state } = applyPrune(rawState, now, ctx.config, lookupMap, {
       snapshotLease: snapshot.lease
     });
-    const callerRoot = callerIdentity && callerIdentity.lookupStatus === "unreachable" ? matchOfflineRoot(state, callerConvId) ?? callerIdentity.rootConversationId : callerIdentity?.rootConversationId ?? "";
+    const effectiveCaller = callerIdentity ? matchOfflineIdentity(state, callerIdentity) : null;
+    const callerPeerKey = effectiveCaller?.peerKey ?? "";
     if (!options.force) {
       if (state.lease) {
-        const ownsLease = state.lease.conversationId === callerConvId || state.lease.rootConversationId === callerRoot;
+        const ownsLease = callerPeerKey !== "" && (state.lease.peerKey === callerPeerKey || effectiveCaller !== null && state.lease.agent === effectiveCaller.agent && state.lease.sessionId === effectiveCaller.sessionId);
         if (!ownsLease) {
-          throw new Error(`Cannot hand off Chrome: lease is held by '${sanitizeDisplayText(state.lease.holderTitle)}' ` + `(conversation://${state.lease.rootConversationId}). Pass --force to override.`);
+          throw new Error(`Cannot hand off Chrome: lease is held by '${sanitizeDisplayText(state.lease.holderTitle)}' ` + `(${state.lease.peerKey}). Pass --force to override.`);
         }
       } else if (state.reservation) {
-        if (state.reservation.rootConversationId !== callerRoot) {
-          throw new Error(`Cannot hand off Chrome: reservation is held by '${sanitizeDisplayText(state.reservation.title)}' ` + `(conversation://${state.reservation.rootConversationId}). Pass --force to override.`);
+        if (state.reservation.peerKey !== callerPeerKey) {
+          throw new Error(`Cannot hand off Chrome: reservation is held by '${sanitizeDisplayText(state.reservation.title)}' ` + `(${state.reservation.peerKey}). Pass --force to override.`);
         }
-      } else if (state.waiters.length > 0 && state.waiters[0]?.rootConversationId !== callerRoot) {
-        throw new Error(`Cannot hand off Chrome: '${sanitizeDisplayText(state.waiters[0]?.title ?? "")}' ` + `(conversation://${state.waiters[0]?.rootConversationId ?? ""}) is ahead in queue. Pass --force to override.`);
+      } else if (state.waiters.length > 0 && state.waiters[0]?.peerKey !== callerPeerKey) {
+        throw new Error(`Cannot hand off Chrome: '${sanitizeDisplayText(state.waiters[0]?.title ?? "")}' ` + `(${state.waiters[0]?.peerKey ?? ""}) is ahead in queue. Pass --force to override.`);
       }
     }
-    let targetRootId = targetIdentity.rootConversationId;
-    let targetTitle = targetIdentity.title;
-    if (targetIdentity.lookupStatus === "unreachable") {
-      const knownWaiter = state.waiters.find((w) => w.conversationId === trimmedTarget);
+    const effectiveTarget = matchOfflineIdentity(state, targetIdentity);
+    let targetRootId = effectiveTarget.rootSessionId;
+    let targetPeerKey = effectiveTarget.peerKey;
+    let targetTitle = effectiveTarget.title;
+    let targetLocationDir = effectiveTarget.locationDir;
+    if (effectiveTarget.lookupStatus === "unreachable") {
+      const knownWaiter = state.waiters.find((w) => w.peerKey === targetPeerKey || w.agent === targetRef.agent && w.sessionId === targetRef.sessionId);
       if (knownWaiter) {
-        targetRootId = knownWaiter.rootConversationId;
+        targetRootId = knownWaiter.rootSessionId;
+        targetPeerKey = knownWaiter.peerKey;
         targetTitle = knownWaiter.title;
-      } else if (state.lease?.conversationId === trimmedTarget) {
-        targetRootId = state.lease.rootConversationId;
+        targetLocationDir = targetLocationDir ?? knownWaiter.locationDir;
+      } else if (state.lease?.agent === targetRef.agent && state.lease.sessionId === targetRef.sessionId) {
+        targetRootId = state.lease.rootSessionId;
+        targetPeerKey = state.lease.peerKey;
         targetTitle = state.lease.holderTitle;
+        targetLocationDir = targetLocationDir ?? state.lease.locationDir;
       }
     }
-    const grantedByRootId = state.lease?.rootConversationId || callerRoot || "";
+    const grantedByPeerKey = state.lease?.peerKey || callerPeerKey || "";
     state.lease = null;
     const reservation = {
-      rootConversationId: targetRootId,
+      agent: targetRef.agent,
+      rootSessionId: targetRootId,
+      peerKey: targetPeerKey,
       title: targetTitle,
-      grantedByRootId,
+      grantedByPeerKey,
       grantedAt: now,
       expiresAt: now + graceSeconds
     };
+    if (targetLocationDir) {
+      reservation.locationDir = targetLocationDir;
+    }
     state.reservation = reservation;
-    const others = state.waiters.filter((w) => w.rootConversationId !== targetRootId);
-    const existingTarget = state.waiters.find((w) => w.rootConversationId === targetRootId);
+    const others = state.waiters.filter((w) => w.peerKey !== targetPeerKey);
+    const existingTarget = state.waiters.find((w) => w.peerKey === targetPeerKey);
     const frontTimestamp = others.length > 0 ? Math.min(now, (others[0]?.enqueuedAt ?? now) - 0.001) : now;
     const frontEntry = {
-      rootConversationId: targetRootId,
-      conversationId: targetIdentity.conversationId,
+      agent: targetRef.agent,
+      sessionId: targetRef.sessionId,
+      rootSessionId: targetRootId,
+      peerKey: targetPeerKey,
       title: targetTitle,
       enqueuedAt: frontTimestamp,
       updatedAt: now,
       expiresAt: Math.max(now + graceSeconds, now + ctx.config.waiterTtlSeconds)
     };
+    if (targetLocationDir) {
+      frontEntry.locationDir = targetLocationDir;
+    }
     if (existingTarget?.note !== undefined) {
       frontEntry.note = existingTarget.note;
     }
@@ -1361,8 +1961,8 @@ async function handleHandoff(targetId, options = {}, deps = {}) {
       ok: true,
       statePath: leasePath,
       reservedFor: reservation,
+      notifyRecipient: targetPeerKey,
       expiresInSeconds: graceSeconds,
-      notifyRecipient: targetRootId,
       waiters: state.waiters
     };
   }, {
@@ -1372,18 +1972,35 @@ async function handleHandoff(targetId, options = {}, deps = {}) {
     nowMs: ctx.wallNowMs,
     sleep: ctx.sleep
   });
+  if (options.notify && callerRef) {
+    try {
+      await handleMessage({
+        target: `${targetRef.agent}:${targetRef.sessionId}`,
+        from: `${callerRef.agent}:${callerRef.sessionId}`,
+        kind: "handoff",
+        text: `Chrome is reserved for you for ${graceSeconds}s. Start your browser task now.`
+      }, deps);
+    } catch {}
+  }
+  return result;
 }
 async function handleYield(options = {}, deps = {}) {
   const ctx = makeDepsContext(deps);
-  const convId = options.conversationId?.trim() || ctx.env.ANTIGRAVITY_CONVERSATION_ID || "";
-  if (!convId) {
-    throw new Error("Unable to determine conversation ID; pass --conversation-id");
+  const callerRef = resolveCallerRef({
+    peer: options.peer,
+    conversationId: options.conversationId,
+    agent: options.agent,
+    sessionId: options.sessionId,
+    env: ctx.env
+  });
+  if (!callerRef) {
+    throw new Error("Unable to determine peer; pass --peer <agent:id> or --conversation-id");
   }
   const { lockPath, leasePath } = statePaths(ctx.env);
   const snapshot = readState(leasePath);
   const [identity, lookupMap] = await Promise.all([
-    resolveIdentity(convId, ctx.lookup, ctx.env),
-    prefetchLookups(collectLookupIds(snapshot), ctx.lookup, Math.min(ctx.config.httpTimeoutMs, 1500))
+    resolvePeerIdentity(callerRef.agent, callerRef.sessionId, ctx),
+    prefetchPeerIdentities(collectLookupKeys(snapshot), ctx, Math.min(ctx.config.httpTimeoutMs, 1500))
   ]);
   return withFileLock(lockPath, async () => {
     const now = ctx.now();
@@ -1391,15 +2008,16 @@ async function handleYield(options = {}, deps = {}) {
     const { state, changed } = applyPrune(rawState, now, ctx.config, lookupMap, {
       snapshotLease: snapshot.lease
     });
-    const rootId = identity.lookupStatus === "unreachable" ? matchOfflineRoot(state, convId) ?? identity.rootConversationId : identity.rootConversationId;
-    const removedWaiter = removeRootFromWaiters(state, rootId);
+    const effective = matchOfflineIdentity(state, identity);
+    const peerKey = effective.peerKey;
+    const removedWaiter = removePeerFromWaiters(state, peerKey);
     let clearedReservation = false;
     let promotedReservation = null;
-    if (state.reservation?.rootConversationId === rootId) {
+    if (state.reservation?.peerKey === peerKey) {
       state.reservation = null;
       clearedReservation = true;
       if (state.lease === null && state.waiters.length > 0) {
-        promotedReservation = promoteNextWaiter(state, rootId, now, ctx.config.graceSeconds);
+        promotedReservation = promoteNextWaiter(state, peerKey, now, ctx.config.graceSeconds);
       }
     }
     if (changed || removedWaiter || clearedReservation) {
@@ -1408,7 +2026,8 @@ async function handleYield(options = {}, deps = {}) {
     return {
       ok: true,
       statePath: leasePath,
-      rootConversationId: rootId,
+      peerKey,
+      rootSessionId: effective.rootSessionId,
       removedWaiter,
       clearedReservation,
       promotedReservation,
@@ -1425,15 +2044,22 @@ async function handleYield(options = {}, deps = {}) {
 }
 async function handleRelease(options = {}, deps = {}) {
   const ctx = makeDepsContext(deps);
-  const convId = options.conversationId?.trim() || ctx.env.ANTIGRAVITY_CONVERSATION_ID || "";
-  if (!convId && !options.force) {
-    throw new Error("Unable to determine conversation ID; pass --conversation-id or --force");
+  const callerRef = resolveCallerRef({
+    peer: options.peer,
+    conversationId: options.conversationId,
+    agent: options.agent,
+    sessionId: options.sessionId,
+    env: ctx.env,
+    force: options.force
+  });
+  if (!callerRef && !options.force) {
+    throw new Error("Unable to determine peer; pass --peer <agent:id> or --force");
   }
   const { lockPath, leasePath } = statePaths(ctx.env);
   const snapshot = readState(leasePath);
   const [identity, lookupMap] = await Promise.all([
-    convId ? resolveIdentity(convId, ctx.lookup, ctx.env) : Promise.resolve(null),
-    prefetchLookups(collectLookupIds(snapshot), ctx.lookup, Math.min(ctx.config.httpTimeoutMs, 1500))
+    callerRef ? resolvePeerIdentity(callerRef.agent, callerRef.sessionId, ctx) : Promise.resolve(null),
+    prefetchPeerIdentities(collectLookupKeys(snapshot), ctx, Math.min(ctx.config.httpTimeoutMs, 1500))
   ]);
   return withFileLock(lockPath, async () => {
     const now = ctx.now();
@@ -1455,14 +2081,14 @@ async function handleRelease(options = {}, deps = {}) {
         waiters: state.waiters
       };
     }
-    const callerRoot = identity && identity.lookupStatus === "unreachable" ? matchOfflineRoot(state, convId) ?? identity.rootConversationId : identity?.rootConversationId ?? "";
-    const ownsLease = options.force || state.lease.conversationId === convId || state.lease.rootConversationId === callerRoot;
+    const effective = identity ? matchOfflineIdentity(state, identity) : null;
+    const ownsLease = options.force || effective !== null && state.lease.agent === effective.agent && (state.lease.sessionId === effective.sessionId || state.lease.peerKey === effective.peerKey);
     if (!ownsLease) {
-      throw new Error(`Cannot release Chrome: lease is held by '${sanitizeDisplayText(state.lease.holderTitle)}' ` + `(conversation://${state.lease.rootConversationId}). Pass --force to override.`);
+      throw new Error(`Cannot release Chrome: lease is held by '${sanitizeDisplayText(state.lease.holderTitle)}' ` + `(${state.lease.peerKey}). Pass --force to override.`);
     }
     const previousLease = state.lease;
     state.lease = null;
-    const reservation = state.reservation === null && state.waiters.length > 0 ? promoteNextWaiter(state, previousLease.rootConversationId, now, ctx.config.graceSeconds) : state.reservation;
+    const reservation = state.reservation === null && state.waiters.length > 0 ? promoteNextWaiter(state, previousLease.peerKey, now, ctx.config.graceSeconds) : state.reservation;
     writeState(leasePath, state);
     return {
       ok: true,
@@ -1483,18 +2109,24 @@ async function handleRelease(options = {}, deps = {}) {
 }
 async function handleEnqueue(options = {}, deps = {}) {
   const ctx = makeDepsContext(deps);
-  const convId = options.conversationId?.trim() || ctx.env.ANTIGRAVITY_CONVERSATION_ID || "";
-  if (!convId) {
-    throw new Error("Unable to determine conversation ID; pass --conversation-id");
+  const callerRef = resolveCallerRef({
+    peer: options.peer,
+    conversationId: options.conversationId,
+    agent: options.agent,
+    sessionId: options.sessionId,
+    env: ctx.env
+  });
+  if (!callerRef) {
+    throw new Error("Unable to determine peer; pass --peer <agent:id> or --conversation-id");
   }
   const { lockPath, leasePath } = statePaths(ctx.env);
   const snapshot = readState(leasePath);
   const [identity, lookupMap] = await Promise.all([
-    resolveIdentity(convId, ctx.lookup, ctx.env),
-    prefetchLookups(collectLookupIds(snapshot), ctx.lookup, Math.min(ctx.config.httpTimeoutMs, 1500))
+    resolvePeerIdentity(callerRef.agent, callerRef.sessionId, ctx),
+    prefetchPeerIdentities(collectLookupKeys(snapshot), ctx, Math.min(ctx.config.httpTimeoutMs, 1500))
   ]);
   if (identity.lookupStatus === "not_found" || identity.archived) {
-    throw new Error(`Cannot enqueue missing or archived conversation '${convId}'`);
+    throw new Error(`Cannot enqueue missing or archived peer '${callerRef.agent}:${callerRef.sessionId}'`);
   }
   return withFileLock(lockPath, async () => {
     const now = ctx.now();
@@ -1502,12 +2134,11 @@ async function handleEnqueue(options = {}, deps = {}) {
     const { state } = applyPrune(rawState, now, ctx.config, lookupMap, {
       snapshotLease: snapshot.lease
     });
-    const effectiveRootId = identity.lookupStatus === "unreachable" ? matchOfflineRoot(state, convId) ?? identity.rootConversationId : identity.rootConversationId;
-    const effectiveIdentity = effectiveRootId === identity.rootConversationId ? identity : { ...identity, rootConversationId: effectiveRootId };
-    if (state.lease?.rootConversationId === effectiveRootId) {
-      throw new Error(`Cannot enqueue conversation '${effectiveRootId}': it already holds the active Chrome lease.`);
+    const effective = matchOfflineIdentity(state, identity);
+    if (state.lease?.peerKey === effective.peerKey) {
+      throw new Error(`Cannot enqueue peer '${effective.peerKey}': it already holds the active Chrome lease.`);
     }
-    const upserted = upsertWaiter(state, effectiveIdentity, now, ctx.config, options.note);
+    const upserted = upsertWaiter(state, effective, now, ctx.config, options.note);
     if (!upserted) {
       throw new Error(`Cannot enqueue: waiter queue is full (max ${MAX_WAITERS})`);
     }
@@ -1529,6 +2160,225 @@ async function handleEnqueue(options = {}, deps = {}) {
     sleep: ctx.sleep
   });
 }
+function sanitizeMessageBody(raw) {
+  let out = "";
+  for (let i = 0;i < raw.length; i++) {
+    const code = raw.charCodeAt(i);
+    if (code === 10 || code === 9) {
+      out += raw[i];
+    } else if (code <= 31 || code === 127) {
+      out += " ";
+    } else {
+      out += raw[i];
+    }
+  }
+  return out.replace(/[ \t]+/g, " ").replace(/\n{3,}/g, `
+
+`).trim();
+}
+function spawnDetached(command, args, cwd) {
+  try {
+    const child = spawn(command, args, {
+      detached: true,
+      stdio: "ignore",
+      cwd,
+      env: process.env
+    });
+    child.on("error", () => {});
+    child.unref();
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, detail: err instanceof Error ? err.message : String(err) };
+  }
+}
+async function defaultDeliverMessage(request, ctx) {
+  if (request.target.agent === "opencode") {
+    const posted = await postOpenCodePrompt(request.target.sessionId, request.text, {
+      env: ctx.env,
+      isPidAlive: ctx.isPidAlive,
+      fetchFn: ctx.fetchFn,
+      timeoutMs: 3000
+    });
+    if (posted.delivered) {
+      return { delivered: true, transport: "opencode-api" };
+    }
+    const spawned2 = spawnDetached("opencode", ["run", "--session", request.target.sessionId, request.text], request.target.locationDir);
+    if (spawned2.ok) {
+      return { delivered: true, transport: "opencode-cli-detached", detail: posted.detail };
+    }
+    return { delivered: false, transport: "opencode", detail: posted.detail ?? spawned2.detail };
+  }
+  const spawned = spawnDetached("agy", [
+    "--server",
+    "--conversation",
+    request.target.sessionId,
+    "--disable-slash-commands",
+    "--print-timeout",
+    "60",
+    "-p",
+    request.text
+  ]);
+  if (spawned.ok) {
+    return { delivered: true, transport: "agy-cli-detached" };
+  }
+  return { delivered: false, transport: "agy-cli", detail: spawned.detail };
+}
+async function handleMessage(options, deps = {}) {
+  const ctx = makeDepsContext(deps);
+  const targetRef = parsePeerTarget(options.target);
+  if (!targetRef.sessionId) {
+    throw new Error("message requires a non-empty <target>");
+  }
+  const callerRef = resolveCallerRef({
+    from: options.from,
+    agent: options.agent,
+    sessionId: options.sessionId,
+    env: ctx.env
+  });
+  if (!callerRef) {
+    throw new Error("Unable to determine caller peer; pass --from <agent:id>");
+  }
+  const kind = options.kind ?? "request";
+  if (kind !== "request" && kind !== "handoff" && kind !== "reply" && kind !== "notify") {
+    throw new Error(`Invalid message kind: ${String(kind)}`);
+  }
+  const body = sanitizeMessageBody(options.text);
+  if (!body) {
+    throw new Error("message text must not be empty");
+  }
+  if (body.length > MAX_MESSAGE_LENGTH) {
+    throw new Error(`message text exceeds ${MAX_MESSAGE_LENGTH} characters (got ${body.length}); summarize instead`);
+  }
+  const { lockPath, leasePath } = statePaths(ctx.env);
+  const snapshot = readState(leasePath);
+  const [resolvedCaller, resolvedTarget, lookupMap] = await Promise.all([
+    resolvePeerIdentity(callerRef.agent, callerRef.sessionId, ctx),
+    resolvePeerIdentity(targetRef.agent, targetRef.sessionId, ctx),
+    prefetchPeerIdentities(collectLookupKeys(snapshot), ctx, Math.min(ctx.config.httpTimeoutMs, 1500))
+  ]);
+  const planned = await withFileLock(lockPath, async () => {
+    const now = ctx.now();
+    const rawState = readState(leasePath);
+    const { state } = applyPrune(rawState, now, ctx.config, lookupMap, {
+      snapshotLease: snapshot.lease
+    });
+    const caller = matchOfflineIdentity(state, resolvedCaller);
+    const target = matchOfflineIdentity(state, resolvedTarget);
+    if (target.lookupStatus === "not_found" || target.archived) {
+      throw new Error(`Cannot message missing or archived peer '${options.target}'`);
+    }
+    if (target.peerKey === caller.peerKey) {
+      throw new Error("Cannot message your own peer key");
+    }
+    const allowed = new Set;
+    if (state.lease) {
+      allowed.add(state.lease.peerKey);
+    }
+    if (state.reservation) {
+      allowed.add(state.reservation.peerKey);
+    }
+    for (const waiter of state.waiters) {
+      allowed.add(waiter.peerKey);
+    }
+    if (!allowed.has(target.peerKey)) {
+      throw new Error(`Cannot message '${target.peerKey}': target is not the current lease holder, reservation owner, or a queued peer.`);
+    }
+    const cooldown = ctx.config.messageCooldownSeconds;
+    if (cooldown > 0) {
+      const recent = state.messageLog.find((entry) => entry.fromPeerKey === caller.peerKey && entry.toPeerKey === target.peerKey && now - entry.sentAt < cooldown);
+      if (recent) {
+        const waitSec = Math.max(1, Math.ceil(cooldown - (now - recent.sentAt)));
+        throw new Error(`Message rate limit: wait ${waitSec}s before messaging '${target.peerKey}' again.`);
+      }
+    }
+    const pairLog = state.messageLog.filter((entry) => entry.fromPeerKey === caller.peerKey && entry.toPeerKey === target.peerKey || entry.fromPeerKey === target.peerKey && entry.toPeerKey === caller.peerKey);
+    const latest = pairLog[pairLog.length - 1];
+    if (kind === "reply") {
+      if (!latest || latest.fromPeerKey !== target.peerKey || latest.kind === "reply") {
+        throw new Error(`Reply loop guard: no unanswered request or handoff from '${target.peerKey}' to reply to.`);
+      }
+    }
+    if (!target.locationDir) {
+      const known = state.lease?.peerKey === target.peerKey ? state.lease : state.reservation?.peerKey === target.peerKey ? state.reservation : state.waiters.find((w) => w.peerKey === target.peerKey);
+      if (known?.locationDir) {
+        target.locationDir = known.locationDir;
+      }
+    }
+    const text = `[browser-lease from=${caller.peerKey} kind=${kind}] ${body}`;
+    state.messageLog.push({
+      fromPeerKey: caller.peerKey,
+      toPeerKey: target.peerKey,
+      kind,
+      sentAt: now
+    });
+    if (state.messageLog.length > 64) {
+      state.messageLog = state.messageLog.slice(state.messageLog.length - 64);
+    }
+    writeState(leasePath, state);
+    const deliveryRequest = {
+      fromPeerKey: caller.peerKey,
+      target: {
+        agent: target.agent,
+        sessionId: target.sessionId,
+        peerKey: target.peerKey,
+        title: target.title
+      },
+      kind,
+      text,
+      rawText: body
+    };
+    if (target.locationDir) {
+      deliveryRequest.target.locationDir = target.locationDir;
+    }
+    return { deliveryRequest, sentAt: now, waiters: state.waiters };
+  }, {
+    timeoutMs: ctx.config.lockTimeoutMs,
+    corruptGraceMs: ctx.config.corruptLockGraceMs,
+    isPidAlive: ctx.isPidAlive,
+    nowMs: ctx.wallNowMs,
+    sleep: ctx.sleep
+  });
+  let delivery;
+  try {
+    delivery = ctx.deliverMessage ? await ctx.deliverMessage(planned.deliveryRequest) : await defaultDeliverMessage(planned.deliveryRequest, ctx);
+  } catch (err) {
+    delivery = {
+      delivered: false,
+      transport: "unknown",
+      detail: err instanceof Error ? err.message : String(err)
+    };
+  }
+  if (!delivery.delivered) {
+    await withFileLock(lockPath, async () => {
+      const state = readState(leasePath);
+      for (let i = state.messageLog.length - 1;i >= 0; i--) {
+        const entry = state.messageLog[i];
+        if (entry && entry.fromPeerKey === planned.deliveryRequest.fromPeerKey && entry.toPeerKey === planned.deliveryRequest.target.peerKey && entry.kind === kind && entry.sentAt === planned.sentAt) {
+          state.messageLog.splice(i, 1);
+          break;
+        }
+      }
+      writeState(leasePath, state);
+    }, {
+      timeoutMs: ctx.config.lockTimeoutMs,
+      corruptGraceMs: ctx.config.corruptLockGraceMs,
+      isPidAlive: ctx.isPidAlive,
+      nowMs: ctx.wallNowMs,
+      sleep: ctx.sleep
+    });
+  }
+  return {
+    ok: true,
+    statePath: leasePath,
+    fromPeerKey: planned.deliveryRequest.fromPeerKey,
+    toPeerKey: planned.deliveryRequest.target.peerKey,
+    kind,
+    delivered: delivery.delivered,
+    transport: delivery.transport,
+    ...delivery.detail ? { detail: delivery.detail } : {},
+    waiters: planned.waiters
+  };
+}
 
 // src/cli.ts
 var MAX_STDIN_BYTES = 16 * 1024 * 1024;
@@ -1539,14 +2389,17 @@ Hook commands (read JSON payload from stdin, fail open):
   stop                                  Stop hook to release active lease and promote waiter
 
 CLI commands (print JSON to stdout):
-  status                                Show pruned lease, reservation, and waiter queue
-  handoff <targetConversationId> [--grace <sec>] [--from <id>] [--force]
-                                        Release lease and reserve Chrome for target root
-  yield [--conversation-id <id>]        Remove your root conversation from queue/reservation
-  release [--conversation-id <id>] [--force]
+  status                                Show pruned lease, reservation, waiters, and message log
+  handoff <agent:id> [--grace <sec>] [--from <agent:id>] [--force] [--notify]
+                                        Release lease and reserve Chrome for target peer
+  yield [--peer <agent:id>] [--conversation-id <id>]
+                                        Remove your peer from queue/reservation
+  release [--peer <agent:id>] [--conversation-id <id>] [--force]
                                         Release active lease and promote waiters[0]
-  enqueue [--note <text>] [--conversation-id <id>]
-                                        Add or update your root conversation in waiter queue
+  enqueue [--note <text>] [--peer <agent:id>] [--conversation-id <id>]
+                                        Add or update your peer in waiter queue
+  message <agent:id> <text...> [--from <agent:id>] [--kind <request|handoff|reply|notify>] [--reply]
+                                        Send a tagged browser-lease coordination message
   --help, -h                            Show this help text
 `;
 async function readStdinText(maxBytes = MAX_STDIN_BYTES) {
@@ -1598,6 +2451,25 @@ async function runHook(mode) {
   process.stdout.write(JSON.stringify(result));
   return 0;
 }
+function takePeerOrConversationFlag(args, index, state) {
+  const arg = args[index] ?? "";
+  if (arg === "--from" || arg.startsWith("--from=")) {
+    const parsed = takeFlagValue(args, index, "--from");
+    state.from = parsed.value;
+    return parsed.next;
+  }
+  if (arg === "--peer" || arg.startsWith("--peer=")) {
+    const parsed = takeFlagValue(args, index, "--peer");
+    state.peer = parsed.value;
+    return parsed.next;
+  }
+  if (arg === "--conversation-id" || arg.startsWith("--conversation-id=")) {
+    const parsed = takeFlagValue(args, index, "--conversation-id");
+    state.conversationId = parsed.value;
+    return parsed.next;
+  }
+  throw new Error(`Unknown argument: ${arg}`);
+}
 async function runCli(argv) {
   const cmd = argv[0] ?? "--help";
   const rest = argv.slice(1);
@@ -1619,14 +2491,17 @@ async function runCli(argv) {
       return 0;
     }
     if (cmd === "handoff") {
-      let targetId = "";
+      let target = "";
       let graceSeconds;
-      let fromId;
+      let from;
       let force = false;
+      let notify = false;
       for (let i = 0;i < rest.length; i++) {
         const arg = rest[i] ?? "";
         if (arg === "--force") {
           force = true;
+        } else if (arg === "--notify") {
+          notify = true;
         } else if (arg === "--grace" || arg.startsWith("--grace=")) {
           const parsed = takeFlagValue(rest, i, "--grace");
           const grace = parseIntFlag(parsed.value, "--grace");
@@ -1637,79 +2512,113 @@ async function runCli(argv) {
           i = parsed.next;
         } else if (arg === "--from" || arg.startsWith("--from=")) {
           const parsed = takeFlagValue(rest, i, "--from");
-          fromId = parsed.value;
+          from = parsed.value;
           i = parsed.next;
         } else if (arg.startsWith("-")) {
           throw new Error(`Unknown flag for handoff: ${arg}`);
-        } else if (!targetId) {
-          targetId = arg;
+        } else if (!target) {
+          target = arg;
         } else {
           throw new Error(`Unexpected positional argument for handoff: ${arg}`);
         }
       }
-      if (!targetId) {
-        throw new Error("handoff requires <targetConversationId>");
+      if (!target) {
+        throw new Error("handoff requires <agent:id>");
       }
-      const res = await handleHandoff(targetId, { graceSeconds, fromId, force });
+      const res = await handleHandoff(target, { graceSeconds, from, force, notify });
       process.stdout.write(`${JSON.stringify(res, null, 2)}
 `);
       return 0;
     }
     if (cmd === "yield") {
-      let conversationId;
-      for (let i = 0;i < rest.length; i++) {
-        const arg = rest[i] ?? "";
-        if (arg === "--conversation-id" || arg.startsWith("--conversation-id=")) {
-          const parsed = takeFlagValue(rest, i, "--conversation-id");
-          conversationId = parsed.value;
-          i = parsed.next;
-        } else {
-          throw new Error(`Unknown argument for yield: ${arg}`);
-        }
+      const state = {};
+      for (let i = 0;i < rest.length; ) {
+        i = takePeerOrConversationFlag(rest, i, state) + 1;
       }
-      const res = await handleYield({ conversationId });
+      const res = await handleYield({
+        peer: state.from ?? state.peer,
+        conversationId: state.conversationId
+      });
       process.stdout.write(`${JSON.stringify(res, null, 2)}
 `);
       return 0;
     }
     if (cmd === "release") {
-      let conversationId;
+      const state = {};
       let force = false;
-      for (let i = 0;i < rest.length; i++) {
+      for (let i = 0;i < rest.length; ) {
         const arg = rest[i] ?? "";
         if (arg === "--force") {
           force = true;
-        } else if (arg === "--conversation-id" || arg.startsWith("--conversation-id=")) {
-          const parsed = takeFlagValue(rest, i, "--conversation-id");
-          conversationId = parsed.value;
-          i = parsed.next;
-        } else {
-          throw new Error(`Unknown argument for release: ${arg}`);
+          i += 1;
+          continue;
         }
+        i = takePeerOrConversationFlag(rest, i, state) + 1;
       }
-      const res = await handleRelease({ conversationId, force });
+      const res = await handleRelease({
+        peer: state.from ?? state.peer,
+        conversationId: state.conversationId,
+        force
+      });
       process.stdout.write(`${JSON.stringify(res, null, 2)}
 `);
       return 0;
     }
     if (cmd === "enqueue") {
-      let conversationId;
+      const state = {};
       let note;
-      for (let i = 0;i < rest.length; i++) {
+      for (let i = 0;i < rest.length; ) {
         const arg = rest[i] ?? "";
         if (arg === "--note" || arg.startsWith("--note=")) {
           const parsed = takeFlagValue(rest, i, "--note");
           note = parsed.value;
+          i = parsed.next + 1;
+          continue;
+        }
+        i = takePeerOrConversationFlag(rest, i, state) + 1;
+      }
+      const res = await handleEnqueue({
+        peer: state.from ?? state.peer,
+        conversationId: state.conversationId,
+        note
+      });
+      process.stdout.write(`${JSON.stringify(res, null, 2)}
+`);
+      return 0;
+    }
+    if (cmd === "message") {
+      let target = "";
+      let from;
+      let kind;
+      const textParts = [];
+      for (let i = 0;i < rest.length; i++) {
+        const arg = rest[i] ?? "";
+        if (arg === "--from" || arg.startsWith("--from=")) {
+          const parsed = takeFlagValue(rest, i, "--from");
+          from = parsed.value;
           i = parsed.next;
-        } else if (arg === "--conversation-id" || arg.startsWith("--conversation-id=")) {
-          const parsed = takeFlagValue(rest, i, "--conversation-id");
-          conversationId = parsed.value;
+        } else if (arg === "--kind" || arg.startsWith("--kind=")) {
+          const parsed = takeFlagValue(rest, i, "--kind");
+          if (parsed.value !== "request" && parsed.value !== "handoff" && parsed.value !== "reply" && parsed.value !== "notify") {
+            throw new Error(`Flag --kind must be request, handoff, reply, or notify`);
+          }
+          kind = parsed.value;
           i = parsed.next;
+        } else if (arg === "--reply") {
+          kind = "reply";
+        } else if (arg.startsWith("-") && arg !== "-") {
+          throw new Error(`Unknown flag for message: ${arg}`);
+        } else if (!target) {
+          target = arg;
         } else {
-          throw new Error(`Unknown argument for enqueue: ${arg}`);
+          textParts.push(arg);
         }
       }
-      const res = await handleEnqueue({ conversationId, note });
+      if (!target) {
+        throw new Error("message requires <agent:id> <text...>");
+      }
+      const text = textParts.join(" ");
+      const res = await handleMessage({ target, text, from, kind });
       process.stdout.write(`${JSON.stringify(res, null, 2)}
 `);
       return 0;

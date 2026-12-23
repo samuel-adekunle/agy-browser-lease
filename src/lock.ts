@@ -16,7 +16,15 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import type { ActiveLease, LeaseState, Reservation, WaiterEntry } from "./types";
+import type {
+  ActiveLease,
+  AgentKind,
+  LeaseState,
+  MessageKind,
+  MessageLedgerEntry,
+  Reservation,
+  WaiterEntry,
+} from "./types";
 
 export const DEFAULT_LOCK_TIMEOUT_MS = 5_000;
 export const DEFAULT_CORRUPT_LOCK_GRACE_MS = 2_000;
@@ -100,7 +108,7 @@ export function defaultIsPidAlive(pid: number): boolean {
 }
 
 export function resolveStateDir(env: NodeJS.ProcessEnv = process.env): string {
-  const override = env.AGY_BROWSER_LEASE_DIR?.trim();
+  const override = env.BROWSER_LEASE_DIR?.trim() || env.AGY_BROWSER_LEASE_DIR?.trim();
   if (override) {
     return override;
   }
@@ -114,7 +122,7 @@ export function resolveStateDir(env: NodeJS.ProcessEnv = process.env): string {
       return linuxRuntime;
     }
   }
-  return path.join(os.homedir(), ".gemini", "runtime");
+  return path.join(os.homedir(), ".local", "state", "browser-lease");
 }
 
 function ensureSafeStateDir(dir: string): void {
@@ -143,17 +151,18 @@ export function statePaths(env: NodeJS.ProcessEnv = process.env): {
   ensureSafeStateDir(dir);
   return {
     dir,
-    lockPath: path.join(dir, "agy-browser-lease.lock"),
-    leasePath: path.join(dir, "agy-browser-lease.json"),
+    lockPath: path.join(dir, "browser-lease.lock"),
+    leasePath: path.join(dir, "browser-lease.json"),
   };
 }
 
 export function emptyState(): LeaseState {
   return {
-    version: 2,
+    version: 3,
     lease: null,
     reservation: null,
     waiters: [],
+    messageLog: [],
   };
 }
 
@@ -188,65 +197,129 @@ function readRegularFileBounded(filePath: string, maxBytes: number): string {
   }
 }
 
+function normalizeAgent(raw: unknown): AgentKind {
+  return raw === "opencode" ? "opencode" : "agy";
+}
+
+function makePeerKey(agent: AgentKind, rootSessionId: string): string {
+  return `${agent}:${rootSessionId}`;
+}
+
 function normalizeActiveLease(raw: unknown): ActiveLease | null {
   if (!isRecord(raw)) {
     return null;
   }
-  const rootConversationId = asString(raw.rootConversationId);
-  const conversationId = asString(raw.conversationId) || rootConversationId;
-  if (!rootConversationId) {
+  const agent = normalizeAgent(raw.agent);
+  const rootSessionId = asString(raw.rootSessionId) || asString(raw.rootConversationId);
+  const sessionId = asString(raw.sessionId) || asString(raw.conversationId) || rootSessionId;
+  if (!rootSessionId) {
     return null;
   }
-  return {
-    conversationId,
-    rootConversationId,
-    parentConversationId: asString(raw.parentConversationId),
-    holderTitle: asString(raw.holderTitle) || rootConversationId,
+  const lease: ActiveLease = {
+    agent,
+    sessionId,
+    rootSessionId,
+    parentSessionId: asString(raw.parentSessionId) || asString(raw.parentConversationId),
+    peerKey: asString(raw.peerKey) || makePeerKey(agent, rootSessionId),
+    holderTitle: asString(raw.holderTitle) || rootSessionId,
     lastTool: asString(raw.lastTool),
     acquiredAt: asNumber(raw.acquiredAt, 0),
     renewedAt: asNumber(raw.renewedAt, 0),
     expiresAt: asNumber(raw.expiresAt, 0),
   };
+  const locationDir = asString(raw.locationDir);
+  if (locationDir) {
+    lease.locationDir = locationDir;
+  }
+  const pid = asNumber(raw.pid, 0);
+  if (Number.isInteger(pid) && pid > 0) {
+    lease.pid = pid;
+  }
+  return lease;
 }
 
 function normalizeReservation(raw: unknown): Reservation | null {
   if (!isRecord(raw)) {
     return null;
   }
-  const rootConversationId = asString(raw.rootConversationId);
-  if (!rootConversationId) {
+  const agent = normalizeAgent(raw.agent);
+  const rootSessionId = asString(raw.rootSessionId) || asString(raw.rootConversationId);
+  if (!rootSessionId) {
     return null;
   }
-  return {
-    rootConversationId,
-    title: asString(raw.title) || rootConversationId,
-    grantedByRootId: asString(raw.grantedByRootId),
+  const reservation: Reservation = {
+    agent,
+    rootSessionId,
+    peerKey: asString(raw.peerKey) || makePeerKey(agent, rootSessionId),
+    title: asString(raw.title) || rootSessionId,
+    grantedByPeerKey:
+      asString(raw.grantedByPeerKey) ||
+      (asString(raw.grantedByRootId) ? makePeerKey("agy", asString(raw.grantedByRootId)) : ""),
     grantedAt: asNumber(raw.grantedAt, 0),
     expiresAt: asNumber(raw.expiresAt, 0),
   };
+  const locationDir = asString(raw.locationDir);
+  if (locationDir) {
+    reservation.locationDir = locationDir;
+  }
+  return reservation;
 }
 
 function normalizeWaiter(raw: unknown): WaiterEntry | null {
   if (!isRecord(raw)) {
     return null;
   }
-  const rootConversationId = asString(raw.rootConversationId);
-  if (!rootConversationId) {
+  const agent = normalizeAgent(raw.agent);
+  const rootSessionId = asString(raw.rootSessionId) || asString(raw.rootConversationId);
+  if (!rootSessionId) {
     return null;
   }
   const note = typeof raw.note === "string" && raw.note.trim() ? raw.note.trim() : undefined;
   const entry: WaiterEntry = {
-    rootConversationId,
-    conversationId: asString(raw.conversationId) || rootConversationId,
-    title: asString(raw.title) || rootConversationId,
+    agent,
+    sessionId: asString(raw.sessionId) || asString(raw.conversationId) || rootSessionId,
+    rootSessionId,
+    peerKey: asString(raw.peerKey) || makePeerKey(agent, rootSessionId),
+    title: asString(raw.title) || rootSessionId,
     enqueuedAt: asNumber(raw.enqueuedAt, 0),
     updatedAt: asNumber(raw.updatedAt, 0),
     expiresAt: asNumber(raw.expiresAt, 0),
   };
+  const locationDir = asString(raw.locationDir);
+  if (locationDir) {
+    entry.locationDir = locationDir;
+  }
   if (note !== undefined) {
     entry.note = note;
   }
   return entry;
+}
+
+const MESSAGE_KINDS = new Set<MessageKind>(["request", "handoff", "reply", "notify"]);
+const MAX_MESSAGE_LOG = 64;
+
+function normalizeMessageLog(raw: unknown): MessageLedgerEntry[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const entries: MessageLedgerEntry[] = [];
+  for (const item of raw) {
+    if (!isRecord(item)) {
+      continue;
+    }
+    const fromPeerKey = asString(item.fromPeerKey);
+    const toPeerKey = asString(item.toPeerKey);
+    const kindRaw = asString(item.kind) as MessageKind;
+    const sentAt = asNumber(item.sentAt, 0);
+    if (!fromPeerKey || !toPeerKey || !MESSAGE_KINDS.has(kindRaw) || !sentAt) {
+      continue;
+    }
+    entries.push({ fromPeerKey, toPeerKey, kind: kindRaw, sentAt });
+  }
+  if (entries.length > MAX_MESSAGE_LOG) {
+    return entries.slice(entries.length - MAX_MESSAGE_LOG);
+  }
+  return entries;
 }
 
 export function readState(leasePath: string): LeaseState {
@@ -273,8 +346,25 @@ export function readState(leasePath: string): LeaseState {
   if (!isRecord(data)) {
     return emptyState();
   }
-  if (data.version !== undefined && data.version !== 2) {
+  if (data.version !== undefined && data.version !== 2 && data.version !== 3) {
     throw new Error(`Unsupported lease state version: ${String(data.version)}`);
+  }
+  if (data.version === 3) {
+    const waitersRaw = Array.isArray(data.waiters) ? data.waiters : [];
+    const waiters: WaiterEntry[] = [];
+    for (const item of waitersRaw) {
+      const waiter = normalizeWaiter(item);
+      if (waiter) {
+        waiters.push(waiter);
+      }
+    }
+    return {
+      version: 3,
+      lease: normalizeActiveLease(data.lease),
+      reservation: normalizeReservation(data.reservation),
+      waiters,
+      messageLog: normalizeMessageLog(data.messageLog),
+    };
   }
   if (data.version === 2) {
     const waitersRaw = Array.isArray(data.waiters) ? data.waiters : [];
@@ -286,10 +376,11 @@ export function readState(leasePath: string): LeaseState {
       }
     }
     return {
-      version: 2,
+      version: 3,
       lease: normalizeActiveLease(data.lease),
       reservation: normalizeReservation(data.reservation),
       waiters,
+      messageLog: [],
     };
   }
 
@@ -298,10 +389,11 @@ export function readState(leasePath: string): LeaseState {
     const legacy = normalizeActiveLease(data);
     if (legacy) {
       return {
-        version: 2,
+        version: 3,
         lease: legacy,
         reservation: null,
         waiters: [],
+        messageLog: [],
       };
     }
   }

@@ -1,15 +1,18 @@
 {
-  "name": "agy-browser-lease",
-  "version": "0.1.1",
-  "description": "Peer-coordinated shared Chrome browser lease and FIFO waiter queue plugin for Antigravity.",
+  "name": "browser-lease",
+  "version": "0.2.0",
+  "description": "Peer-coordinated shared Chrome browser lease, FIFO waiter queue, and cross-agent handoff plugin for Antigravity and OpenCode.",
   "license": "MIT",
   "type": "module",
   "repository": {
     "type": "git",
-    "url": "https://github.com/samuel-adekunle/agy-browser-lease.git"
+    "url": "https://github.com/samuel-adekunle/browser-lease.git"
+  },
+  "exports": {
+    ".": "./src/opencode.ts"
   },
   "bin": {
-    "agy-browser-lease": "./hooks/browser-lease.mjs"
+    "browser-lease": "./hooks/browser-lease.mjs"
   },
   "scripts": {
     "build": "bun build src/cli.ts --outfile hooks/browser-lease.mjs --target=node --format=esm && chmod +x hooks/browser-lease.mjs",
@@ -23,5 +26,8 @@
     "@types/bun": "^1.5.0",
     "@types/node": "^24.0.0",
     "typescript": "^5.9.3"
+  },
+  "dependencies": {
+    "@opencode/plugin": "2.6.7"
   }
 }

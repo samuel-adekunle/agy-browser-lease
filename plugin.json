@@ -1,18 +1,18 @@
 {
   "name": "browser-lease",
   "displayName": "Browser Lease",
-  "version": "0.1.1",
-  "description": "Peer-coordinated shared Chrome browser lease and FIFO waiter queue for Antigravity (CLI, IDE, App). Serializes concurrent conversations and subagents sharing Chrome DevTools MCP.",
+  "version": "0.2.0",
+  "description": "Peer-coordinated shared Chrome browser lease, FIFO waiter queue, and cross-agent handoff for Antigravity and OpenCode. Serializes concurrent conversations, subagents, and agents sharing Chrome DevTools MCP.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "Samuel Adekunle",
     "url": "https://github.com/samuel-adekunle"
   },
-  "homepage": "https://github.com/samuel-adekunle/agy-browser-lease",
-  "repository": "https://github.com/samuel-adekunle/agy-browser-lease",
+  "homepage": "https://github.com/samuel-adekunle/browser-lease",
+  "repository": "https://github.com/samuel-adekunle/browser-lease",
   "suggestedPrompts": [
     "Check the current shared Chrome browser lease status and queue",
-    "Release Chrome and hand off the lease to the next waiting conversation",
+    "Release Chrome and hand off the lease to the next waiting peer",
     "Yield my place in the shared Chrome browser queue"
   ]
 }

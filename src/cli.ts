@@ -3,6 +3,7 @@
 import {
   handleEnqueue,
   handleHandoff,
+  handleMessage,
   handlePre,
   handleRelease,
   handleStatus,
@@ -11,7 +12,7 @@ import {
   parseStrictInt,
 } from "./lease";
 import { isRecord } from "./lock";
-import type { HookPayload, LeaseDecision } from "./types";
+import type { HookPayload, LeaseDecision, MessageKind } from "./types";
 
 const MAX_STDIN_BYTES = 16 * 1024 * 1024;
 
@@ -22,14 +23,17 @@ Hook commands (read JSON payload from stdin, fail open):
   stop                                  Stop hook to release active lease and promote waiter
 
 CLI commands (print JSON to stdout):
-  status                                Show pruned lease, reservation, and waiter queue
-  handoff <targetConversationId> [--grace <sec>] [--from <id>] [--force]
-                                        Release lease and reserve Chrome for target root
-  yield [--conversation-id <id>]        Remove your root conversation from queue/reservation
-  release [--conversation-id <id>] [--force]
+  status                                Show pruned lease, reservation, waiters, and message log
+  handoff <agent:id> [--grace <sec>] [--from <agent:id>] [--force] [--notify]
+                                        Release lease and reserve Chrome for target peer
+  yield [--peer <agent:id>] [--conversation-id <id>]
+                                        Remove your peer from queue/reservation
+  release [--peer <agent:id>] [--conversation-id <id>] [--force]
                                         Release active lease and promote waiters[0]
-  enqueue [--note <text>] [--conversation-id <id>]
-                                        Add or update your root conversation in waiter queue
+  enqueue [--note <text>] [--peer <agent:id>] [--conversation-id <id>]
+                                        Add or update your peer in waiter queue
+  message <agent:id> <text...> [--from <agent:id>] [--kind <request|handoff|reply|notify>] [--reply]
+                                        Send a tagged browser-lease coordination message
   --help, -h                            Show this help text
 `;
 
@@ -90,6 +94,30 @@ async function runHook(mode: "pre" | "stop"): Promise<number> {
   return 0;
 }
 
+function takePeerOrConversationFlag(
+  args: string[],
+  index: number,
+  state: { peer?: string; conversationId?: string; from?: string },
+): number {
+  const arg = args[index] ?? "";
+  if (arg === "--from" || arg.startsWith("--from=")) {
+    const parsed = takeFlagValue(args, index, "--from");
+    state.from = parsed.value;
+    return parsed.next;
+  }
+  if (arg === "--peer" || arg.startsWith("--peer=")) {
+    const parsed = takeFlagValue(args, index, "--peer");
+    state.peer = parsed.value;
+    return parsed.next;
+  }
+  if (arg === "--conversation-id" || arg.startsWith("--conversation-id=")) {
+    const parsed = takeFlagValue(args, index, "--conversation-id");
+    state.conversationId = parsed.value;
+    return parsed.next;
+  }
+  throw new Error(`Unknown argument: ${arg}`);
+}
+
 async function runCli(argv: string[]): Promise<number> {
   const cmd = argv[0] ?? "--help";
   const rest = argv.slice(1);
@@ -114,14 +142,17 @@ async function runCli(argv: string[]): Promise<number> {
     }
 
     if (cmd === "handoff") {
-      let targetId = "";
+      let target = "";
       let graceSeconds: number | undefined;
-      let fromId: string | undefined;
+      let from: string | undefined;
       let force = false;
+      let notify = false;
       for (let i = 0; i < rest.length; i++) {
         const arg = rest[i] ?? "";
         if (arg === "--force") {
           force = true;
+        } else if (arg === "--notify") {
+          notify = true;
         } else if (arg === "--grace" || arg.startsWith("--grace=")) {
           const parsed = takeFlagValue(rest, i, "--grace");
           const grace = parseIntFlag(parsed.value, "--grace");
@@ -132,79 +163,118 @@ async function runCli(argv: string[]): Promise<number> {
           i = parsed.next;
         } else if (arg === "--from" || arg.startsWith("--from=")) {
           const parsed = takeFlagValue(rest, i, "--from");
-          fromId = parsed.value;
+          from = parsed.value;
           i = parsed.next;
         } else if (arg.startsWith("-")) {
           throw new Error(`Unknown flag for handoff: ${arg}`);
-        } else if (!targetId) {
-          targetId = arg;
+        } else if (!target) {
+          target = arg;
         } else {
           throw new Error(`Unexpected positional argument for handoff: ${arg}`);
         }
       }
-      if (!targetId) {
-        throw new Error("handoff requires <targetConversationId>");
+      if (!target) {
+        throw new Error("handoff requires <agent:id>");
       }
-      const res = await handleHandoff(targetId, { graceSeconds, fromId, force });
+      const res = await handleHandoff(target, { graceSeconds, from, force, notify });
       process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
       return 0;
     }
 
     if (cmd === "yield") {
-      let conversationId: string | undefined;
-      for (let i = 0; i < rest.length; i++) {
-        const arg = rest[i] ?? "";
-        if (arg === "--conversation-id" || arg.startsWith("--conversation-id=")) {
-          const parsed = takeFlagValue(rest, i, "--conversation-id");
-          conversationId = parsed.value;
-          i = parsed.next;
-        } else {
-          throw new Error(`Unknown argument for yield: ${arg}`);
-        }
+      const state: { peer?: string; conversationId?: string; from?: string } = {};
+      for (let i = 0; i < rest.length; ) {
+        i = takePeerOrConversationFlag(rest, i, state) + 1;
       }
-      const res = await handleYield({ conversationId });
+      const res = await handleYield({
+        peer: state.from ?? state.peer,
+        conversationId: state.conversationId,
+      });
       process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
       return 0;
     }
 
     if (cmd === "release") {
-      let conversationId: string | undefined;
+      const state: { peer?: string; conversationId?: string; from?: string } = {};
       let force = false;
-      for (let i = 0; i < rest.length; i++) {
+      for (let i = 0; i < rest.length; ) {
         const arg = rest[i] ?? "";
         if (arg === "--force") {
           force = true;
-        } else if (arg === "--conversation-id" || arg.startsWith("--conversation-id=")) {
-          const parsed = takeFlagValue(rest, i, "--conversation-id");
-          conversationId = parsed.value;
-          i = parsed.next;
-        } else {
-          throw new Error(`Unknown argument for release: ${arg}`);
+          i += 1;
+          continue;
         }
+        i = takePeerOrConversationFlag(rest, i, state) + 1;
       }
-      const res = await handleRelease({ conversationId, force });
+      const res = await handleRelease({
+        peer: state.from ?? state.peer,
+        conversationId: state.conversationId,
+        force,
+      });
       process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
       return 0;
     }
 
     if (cmd === "enqueue") {
-      let conversationId: string | undefined;
+      const state: { peer?: string; conversationId?: string; from?: string } = {};
       let note: string | undefined;
-      for (let i = 0; i < rest.length; i++) {
+      for (let i = 0; i < rest.length; ) {
         const arg = rest[i] ?? "";
         if (arg === "--note" || arg.startsWith("--note=")) {
           const parsed = takeFlagValue(rest, i, "--note");
           note = parsed.value;
+          i = parsed.next + 1;
+          continue;
+        }
+        i = takePeerOrConversationFlag(rest, i, state) + 1;
+      }
+      const res = await handleEnqueue({
+        peer: state.from ?? state.peer,
+        conversationId: state.conversationId,
+        note,
+      });
+      process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+      return 0;
+    }
+
+    if (cmd === "message") {
+      let target = "";
+      let from: string | undefined;
+      let kind: MessageKind | undefined;
+      const textParts: string[] = [];
+      for (let i = 0; i < rest.length; i++) {
+        const arg = rest[i] ?? "";
+        if (arg === "--from" || arg.startsWith("--from=")) {
+          const parsed = takeFlagValue(rest, i, "--from");
+          from = parsed.value;
           i = parsed.next;
-        } else if (arg === "--conversation-id" || arg.startsWith("--conversation-id=")) {
-          const parsed = takeFlagValue(rest, i, "--conversation-id");
-          conversationId = parsed.value;
+        } else if (arg === "--kind" || arg.startsWith("--kind=")) {
+          const parsed = takeFlagValue(rest, i, "--kind");
+          if (
+            parsed.value !== "request" &&
+            parsed.value !== "handoff" &&
+            parsed.value !== "reply" &&
+            parsed.value !== "notify"
+          ) {
+            throw new Error(`Flag --kind must be request, handoff, reply, or notify`);
+          }
+          kind = parsed.value;
           i = parsed.next;
+        } else if (arg === "--reply") {
+          kind = "reply";
+        } else if (arg.startsWith("-") && arg !== "-") {
+          throw new Error(`Unknown flag for message: ${arg}`);
+        } else if (!target) {
+          target = arg;
         } else {
-          throw new Error(`Unknown argument for enqueue: ${arg}`);
+          textParts.push(arg);
         }
       }
-      const res = await handleEnqueue({ conversationId, note });
+      if (!target) {
+        throw new Error("message requires <agent:id> <text...>");
+      }
+      const text = textParts.join(" ");
+      const res = await handleMessage({ target, text, from, kind });
       process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
       return 0;
     }
