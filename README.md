@@ -29,8 +29,9 @@ calls through one shared state file (`browser-lease.json`) with:
   `handoff --notify` / `message`, with peer allowlisting, 400-char cap, 15s
   per-direction cooldown, and one-reply-per-cycle loop protection. OpenCode
   sessions wake through `session.prompt` / loopback prompt API; `agy` sessions
-  wake through a detached `agy --server --conversation <id> -p` invocation
-  (never `--dangerously-skip-permissions`).
+  wake through a detached `agy --conversation <id> --disable-slash-commands
+  --print-timeout 60s -p <text>` invocation (never `--server` and never
+  `--dangerously-skip-permissions`).
 - **Native OpenCode V2 plugin:** registers `browser_lease` tools
   (`status`, `handoff`, `yield`, `release`, `enqueue`, `message`), the
   `browser-lease` skill, `execute.before`/`execute.after` tool hooks, and
